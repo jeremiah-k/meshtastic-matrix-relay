@@ -150,9 +150,10 @@ def test_workflow_upload_is_gated_and_preflight_matches_current_manifest(tmp_pat
         ],
         check=True,
     )
-    # The published MEDRE pins are indexed requirements, so metadata preflight
-    # allows them; wheel validation and real index resolution remain required.
-    assert output.read_text() == "eligible=true\n"
+    # This branch pins mtjk to a git ref, which PyPI rejects, so the metadata
+    # preflight must refuse it. Restore "eligible=true" together with the
+    # released mtjk pin when this test lane is retired.
+    assert output.read_text() == "eligible=false\n"
 
 
 @pytest.mark.parametrize(

@@ -1396,7 +1396,7 @@ requires-dist = [
     { name = "medre-adapter-matrix", specifier = "==0.3.2" },
     { name = "mindroom-nio", specifier = "==1.4.12" },
     { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.12" },
-    { name = "mtjk", specifier = "==2.7.11.post16" },
+    { name = "mtjk", git = "https://github.com/jeremiah-k/mtjk.git?rev=develop" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
     { name = "nh3", specifier = "==0.3.8" },
     { name = "pillow", specifier = "==13.0.0" },
@@ -1491,7 +1491,7 @@ wheels = [
 [[package]]
 name = "mtjk"
 version = "2.7.11.post16"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/jeremiah-k/mtjk.git?rev=develop#d8405e4a743db806d569763764b7623d6522e559" }
 dependencies = [
     { name = "argcomplete" },
     { name = "bleak" },
@@ -1509,10 +1509,6 @@ dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
     { name = "wcwidth" },
     { name = "websockets" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/a5/17/da4a8008fda8dcfe02d371c13202dfde4c9c8dbfc0798dc3a51c1b39b3c3/mtjk-2.7.11.post16.tar.gz", hash = "sha256:1cec982b5baa30661fb243b0766f52f6426d18137ec1df791626f038bef48387", size = 1840129, upload-time = "2026-12-12T21:41:11.69Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/50/eb/0392f63ffdc4f747433876e65cca36aaf5ef824811316d55a67a3ed3d898/mtjk-2.7.11.post16-py3-none-any.whl", hash = "sha256:f59e63dce1c170339ff18ceb4ba0e53e68b8b4b9c202e86192562208f6403574", size = 1092958, upload-time = "2026-12-12T21:41:10.062Z" },
 ]
 
 [[package]]
