@@ -16,6 +16,10 @@ from mmrelay.constants.messages import (
     PORTNUM_DETECTION_SENSOR_APP,
     PORTNUM_TEXT_MESSAGE_APP,
 )
+from mmrelay.constants.network import (
+    CONFIG_KEY_CONNECTION_TYPE,
+    CONNECTION_TYPE_WEBSOCKET,
+)
 from mmrelay.meshtastic.node_identity import normalize_node_id
 from mmrelay.meshtastic.packet_routing import (
     PacketAction,
@@ -24,6 +28,10 @@ from mmrelay.meshtastic.packet_routing import (
     classify_packet,
 )
 from mmrelay.meshtastic.reaction_preview import reaction_preview
+from mmrelay.meshtastic.websocket import (
+    websocket_session_replaced,
+    yield_websocket_session,
+)
 
 __all__ = [
     "_schedule_startup_drain_deadline_cleanup",
@@ -393,6 +401,16 @@ def _schedule_startup_drain_deadline_cleanup(startup_drain_deadline: float) -> N
         )
 
 
+def _websocket_reconnect_blocked() -> bool:
+    if not facade._websocket_session_yielded:
+        return False
+    settings = (facade.config or {}).get(CONFIG_SECTION_MESHTASTIC)
+    return (
+        isinstance(settings, dict)
+        and settings.get(CONFIG_KEY_CONNECTION_TYPE) == CONNECTION_TYPE_WEBSOCKET
+    )
+
+
 def on_lost_meshtastic_connection(
     interface: Any = None,
     detection_source: str = "unknown",
@@ -413,6 +431,8 @@ def on_lost_meshtastic_connection(
             return
         active_client = facade.meshtastic_client
         active_client_id = facade._relay_active_client_id
+        if active_client is None and _websocket_reconnect_blocked():
+            return
         if (
             interface is not None
             and active_client is None
@@ -438,7 +458,8 @@ def on_lost_meshtastic_connection(
                     expected_client_id,
                 )
                 return
-        if facade.reconnecting:
+        replaced = websocket_session_replaced(active_client)
+        if facade.reconnecting and not replaced:
             facade.logger.debug(
                 "Reconnection already in progress. Skipping additional reconnection attempt."
             )
@@ -448,7 +469,12 @@ def on_lost_meshtastic_connection(
             interface, detection_source, topic
         )
 
-        facade.logger.error(f"Lost connection ({detection_source}). Reconnecting...")
+        if replaced:
+            yield_websocket_session()
+        else:
+            facade.logger.error(
+                f"Lost connection ({detection_source}). Reconnecting..."
+            )
 
         _tear_down_meshtastic_client_for_disconnect(detection_source)
         facade.meshtastic_client = None
@@ -469,7 +495,8 @@ def on_lost_meshtastic_connection(
             ble_future, stale_exec, stale_addr, detection_source
         )
         _reset_ble_degraded_state_after_disconnect(stale_addr)
-        _schedule_reconnect_after_disconnect()
+        if not replaced:
+            _schedule_reconnect_after_disconnect()
 
 
 async def reconnect(*, _owner: object | None = None) -> None:
@@ -482,12 +509,14 @@ async def reconnect(*, _owner: object | None = None) -> None:
     """
     backoff_time = facade.DEFAULT_BACKOFF_TIME
     try:
-        while not facade.shutting_down:
+        while not facade.shutting_down and not _websocket_reconnect_blocked():
             try:
                 facade.logger.info(
                     f"Reconnection attempt starting in {backoff_time} seconds..."
                 )
                 await facade.asyncio.sleep(backoff_time)
+                if _websocket_reconnect_blocked():
+                    break
                 if facade.shutting_down:
                     facade.logger.debug(
                         "Shutdown in progress. Aborting reconnection attempts."
@@ -503,6 +532,8 @@ async def reconnect(*, _owner: object | None = None) -> None:
                 )
                 facade.reconnect_task_future = connect_future
                 connected_client = await connect_future
+                if _websocket_reconnect_blocked():
+                    break
                 if connected_client is not None:
                     facade.logger.info("Reconnected successfully.")
                     break

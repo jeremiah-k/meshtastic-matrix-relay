@@ -257,6 +257,7 @@ def get_startup_drain_complete_event() -> threading.Event | None:
 meshtastic_client = None
 # Session guard to reject callbacks emitted by stale interfaces after reconnect.
 _relay_active_client_id: int | None = None
+_websocket_session_yielded = False
 meshtastic_iface = None  # BLE interface instance for process lifetime
 event_loop = None  # Will be set from main.py
 

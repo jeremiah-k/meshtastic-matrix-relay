@@ -244,6 +244,10 @@ For `wss://`, MMRelay verifies the certificate and hostname. Omit
 `websocket_ca` to use the system trust store, or supply a PEM CA file
 that the relay process can read. Use `ws://` only on a trusted network.
 
+The radio accepts one WebSocket client at a time. MMRelay retries ordinary
+link drops. If another client takes the slot, MMRelay yields it until the
+relay process is restarted.
+
 ## Environment Variable Overrides
 
 > **Note**: Environment variables are provided for advanced deployment scenarios and are **not recommended for most users**. The config.yaml approach is simpler, more maintainable, and easier to troubleshoot. Use environment variables only when you have specific deployment requirements that cannot be met with config.yaml.

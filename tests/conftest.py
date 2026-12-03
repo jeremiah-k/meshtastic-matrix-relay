@@ -567,6 +567,7 @@ def reset_meshtastic_globals():
         ),
         "RELAY_START_TIME": getattr(mu, "RELAY_START_TIME", None),
         "_relay_active_client_id": getattr(mu, "_relay_active_client_id", None),
+        "_websocket_session_yielded": mu._websocket_session_yielded,
         "_relay_connection_started_monotonic_secs": getattr(
             mu, "_relay_connection_started_monotonic_secs", None
         ),
@@ -651,6 +652,7 @@ def reset_meshtastic_globals():
     )
     mu.RELAY_START_TIME = time.time()
     mu._relay_active_client_id = None
+    mu._websocket_session_yielded = False
     mu._relay_connection_started_monotonic_secs = time.monotonic()
     mu._relay_rx_time_clock_skew_secs = None
     mu._relay_startup_drain_deadline_monotonic_secs = None

@@ -118,3 +118,69 @@ def test_missing_websocket_sdk_fails_before_attempting_any_transport(
     assert relay.connect_meshtastic(websocket_config) is None
     logger.error.assert_called_once()
     assert "mmrelay websocket extra" in str(logger.error.call_args.args[1])
+
+
+@pytest.mark.usefixtures("reset_meshtastic_globals")
+@pytest.mark.parametrize("reconnecting", [False, True])
+def test_replaced_session_yields_the_slot_even_during_reconnect(
+    monkeypatch: pytest.MonkeyPatch,
+    websocket_config: dict[str, Any],
+    reconnecting: bool,
+) -> None:
+    from mmrelay.meshtastic import events
+
+    client = Mock(
+        failure=ConnectionError(
+            "WebSocket PhoneAPI session was replaced by another client"
+        )
+    )
+    monkeypatch.setattr(relay, "config", websocket_config)
+    monkeypatch.setattr(relay, "meshtastic_client", client)
+    monkeypatch.setattr(relay, "reconnecting", reconnecting)
+    schedule = Mock()
+    factory = Mock()
+    monkeypatch.setattr(events, "_schedule_reconnect_after_disconnect", schedule)
+    monkeypatch.setattr(connection, "websocket_factory", factory)
+
+    events.on_lost_meshtastic_connection(client)
+
+    assert relay.meshtastic_client is None
+    assert relay.connect_meshtastic(websocket_config, force_connect=True) is None
+    assert relay.connect_meshtastic(websocket_config) is None
+    schedule.assert_not_called()
+    factory.assert_not_called()
+
+
+@pytest.mark.usefixtures("reset_meshtastic_globals")
+def test_startup_replacement_ends_websocket_retry(
+    monkeypatch: pytest.MonkeyPatch, websocket_config: dict[str, Any]
+) -> None:
+    factory = Mock(
+        side_effect=ConnectionError(
+            "WebSocket PhoneAPI session was replaced by another client"
+        )
+    )
+    monkeypatch.setattr(connection, "websocket_factory", lambda: factory)
+
+    assert relay.connect_meshtastic(websocket_config) is None
+    assert relay.connect_meshtastic(websocket_config, force_connect=True) is None
+    assert relay.meshtastic_client is None
+    factory.assert_called_once()
+
+
+@pytest.mark.usefixtures("reset_meshtastic_globals")
+def test_ordinary_websocket_loss_schedules_reconnect(
+    monkeypatch: pytest.MonkeyPatch, websocket_config: dict[str, Any]
+) -> None:
+    from mmrelay.meshtastic import events
+
+    client = Mock(failure=ConnectionError("WebSocket PhoneAPI session closed"))
+    schedule = Mock()
+    monkeypatch.setattr(relay, "config", websocket_config)
+    monkeypatch.setattr(relay, "meshtastic_client", client)
+    monkeypatch.setattr(events, "_schedule_reconnect_after_disconnect", schedule)
+
+    events.on_lost_meshtastic_connection(client)
+
+    assert relay.meshtastic_client is None
+    schedule.assert_called_once_with()

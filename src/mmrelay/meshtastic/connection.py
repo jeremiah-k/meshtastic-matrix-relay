@@ -41,7 +41,9 @@ from mmrelay.meshtastic.cancellation import construct_interface
 from mmrelay.meshtastic.websocket import (
     WebSocketConfigurationError,
     websocket_factory,
+    websocket_session_replaced,
     websocket_settings,
+    yield_websocket_session,
 )
 
 __all__ = [
@@ -730,6 +732,9 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
             facade.matrix_rooms = facade.config["matrix_rooms"]
 
     with facade.meshtastic_lock:
+        if websocket_session_replaced(facade.meshtastic_client):
+            yield_websocket_session()
+            return None
         if facade.meshtastic_client and not force_connect:
             return facade.meshtastic_client
 
@@ -850,6 +855,8 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
 
     websocket = None
     if connection_type == CONNECTION_TYPE_WEBSOCKET:
+        if facade._websocket_session_yielded:
+            return None
         try:
             url, tls_context = websocket_settings(meshtastic_settings)
             websocket = functools.partial(
@@ -1606,6 +1613,10 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
             elif websocket is not None:
                 facade.logger.info("Connecting to the configured WebSocket PhoneAPI")
                 client = websocket()
+                if not client.isConnected.is_set():
+                    raise client.failure or ConnectionError(
+                        "WebSocket PhoneAPI disconnected during connection setup"
+                    )
 
             elif connection_type == CONNECTION_TYPE_TCP:
                 # TCP connection
@@ -1891,6 +1902,12 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
 
                 # Subscribe to message and connection-lost events.
                 facade.ensure_meshtastic_callbacks_subscribed()
+                # Cover disconnects that happened before this client could
+                # publish to the relay's connection-lost subscriber.
+                if websocket is not None and not client.isConnected.is_set():
+                    raise client.failure or ConnectionError(
+                        "WebSocket PhoneAPI disconnected during connection setup"
+                    )
 
                 facade._schedule_connect_time_calibration_probe(
                     client,
@@ -2039,6 +2056,9 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 startup_drain_applied_for_this_connect=startup_drain_applied_for_this_connect,
                 reconnect_bootstrap_armed_for_this_connect=reconnect_bootstrap_armed_for_this_connect,
             )
+            if websocket is not None and websocket_session_replaced(e):
+                yield_websocket_session()
+                return None
             typed_action, attempts, timeout_attempts = (
                 _handle_typed_ble_exception_after_rollback(
                     e,
