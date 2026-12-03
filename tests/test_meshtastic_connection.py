@@ -2015,6 +2015,94 @@ class TestWebsocketConnection:
         result = _connect_meshtastic_impl()
         assert result is None
 
+    def test_missing_ca_file_is_rejected_without_retry(self):
+        # ssl.create_default_context(cafile=...) raises OSError for a missing
+        # CA file, which would otherwise enter the generic retry path and
+        # back off forever on a filesystem problem.
+        stub_class = MagicMock()
+        config = self._websocket_config(
+            websocket_url="wss://meshtastic.local",
+            websocket_ca="/nonexistent/meshtastic-ca.pem",
+            retries=0,  # 0 means infinite retries
+        )
+        with (
+            patch(
+                "mmrelay.meshtastic.connection.ssl.create_default_context"
+            ) as mock_context,
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is None
+        mock_context.assert_not_called()
+        stub_class.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert "not a readable file" in error_text
+
+    @pytest.mark.skipif(
+        os.name != "posix" or getattr(os, "geteuid", lambda: -1)() == 0,
+        reason="file readability cannot be revoked for root or on this platform",
+    )
+    def test_unreadable_ca_file_is_rejected_without_retry(self, tmp_path):
+        ca_path = tmp_path / "meshtastic-ca.pem"
+        ca_path.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        ca_path.chmod(0o000)
+        stub_class = MagicMock()
+        config = self._websocket_config(
+            websocket_url="wss://meshtastic.local",
+            websocket_ca=str(ca_path),
+            retries=0,  # 0 means infinite retries
+        )
+        with (
+            patch(
+                "mmrelay.meshtastic.connection.ssl.create_default_context"
+            ) as mock_context,
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is None
+        mock_context.assert_not_called()
+        stub_class.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert "not a readable file" in error_text
+
+    def test_ca_load_failure_is_rejected_without_retry(self, tmp_path):
+        # Covers state that changes between the readability check and the
+        # certificate load, and PEM content the ssl module rejects: both
+        # surface as OSError from ssl.create_default_context().
+        ca_path = tmp_path / "meshtastic-ca.pem"
+        ca_path.write_text("garbage that is not a certificate\n", encoding="utf-8")
+        stub_class = MagicMock()
+        config = self._websocket_config(
+            websocket_url="wss://meshtastic.local",
+            websocket_ca=str(ca_path),
+            retries=0,  # 0 means infinite retries
+        )
+        with (
+            patch(
+                "mmrelay.meshtastic.connection.ssl.create_default_context",
+                side_effect=OSError("PEM lib error"),
+            ) as mock_context,
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is None
+        mock_context.assert_called_once_with(cafile=str(ca_path))
+        stub_class.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert "Failed to load websocket_ca" in error_text
+
     def test_missing_module_is_fatal_without_retry(self):
         # The transport module is absent from the client library. sys.modules
         # pinned to None forces the import failure regardless of which

@@ -1712,12 +1712,7 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 websocket_ca = facade.config["meshtastic"].get(CONFIG_KEY_WEBSOCKET_CA)
                 tls_context: ssl.SSLContext | None = None
                 if websocket_ca:
-                    if urllib.parse.urlsplit(str(websocket_url)).scheme == "wss":
-                        # A caller-supplied CA replaces the system trust store
-                        tls_context = ssl.create_default_context(
-                            cafile=str(websocket_ca)
-                        )
-                    else:
+                    if urllib.parse.urlsplit(str(websocket_url)).scheme != "wss":
                         # `mmrelay check` rejects this pairing, but startup does
                         # not run the configuration check. Connecting over
                         # plaintext ws:// while a CA is configured would drop
@@ -1728,6 +1723,29 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                             "values, but websocket_url is %r. Use wss:// or remove "
                             "websocket_ca from the configuration.",
                             websocket_url,
+                        )
+                        return None
+                    ca_path = str(websocket_ca)
+                    # `mmrelay check` verifies the CA file, but startup does not
+                    # run the configuration check. A missing or unreadable file
+                    # would raise inside ssl.create_default_context() and enter
+                    # the retry loop; backoff cannot repair the filesystem.
+                    if not os.path.isfile(ca_path) or not os.access(ca_path, os.R_OK):
+                        facade.logger.error(
+                            "websocket_ca %r is not a readable file. websocket_ca "
+                            "must point to a readable PEM certificate file path.",
+                            websocket_ca,
+                        )
+                        return None
+                    # A caller-supplied CA replaces the system trust store
+                    try:
+                        tls_context = ssl.create_default_context(cafile=ca_path)
+                    except OSError as exc:
+                        # Covers paths that change state between the
+                        # readability check and the certificate load, and PEM
+                        # content the ssl module rejects.
+                        facade.logger.error(
+                            "Failed to load websocket_ca %r: %s", websocket_ca, exc
                         )
                         return None
 
