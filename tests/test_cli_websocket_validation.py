@@ -45,6 +45,10 @@ def test_websocket_url_accepts_valid_endpoints(url):
         "wss://user:pass@meshtastic.local",
         "ws://meshtastic.local/path with space",
         "ws://meshtastic.local\t",
+        "ws://meshtastic.local/api/v1/ws?token=secret",
+        "wss://meshtastic.local/api/v1/ws?token=secret",
+        "ws://meshtastic.local#insecure",
+        "wss://meshtastic.local/api/v1/ws#insecure",
         "",
         None,
         4403,
@@ -190,6 +194,35 @@ class TestCheckConfigWebsocketConnection(unittest.TestCase):
         self.assertFalse(result)
         mock_print.assert_any_call(
             "Error: Invalid 'websocket_url' value: wss://user:pass@meshtastic.local"
+        )
+
+    def test_rejects_query_string(self):
+        config = {
+            **self.valid_config,
+            "meshtastic": {
+                **self.valid_config["meshtastic"],
+                "websocket_url": "ws://meshtastic.local/api/v1/ws?token=secret",
+            },
+        }
+        result, mock_print = self._run_check_config(config)
+        self.assertFalse(result)
+        mock_print.assert_any_call(
+            "Error: Invalid 'websocket_url' value: "
+            "ws://meshtastic.local/api/v1/ws?token=secret"
+        )
+
+    def test_rejects_fragment(self):
+        config = {
+            **self.valid_config,
+            "meshtastic": {
+                **self.valid_config["meshtastic"],
+                "websocket_url": "wss://meshtastic.local#insecure",
+            },
+        }
+        result, mock_print = self._run_check_config(config)
+        self.assertFalse(result)
+        mock_print.assert_any_call(
+            "Error: Invalid 'websocket_url' value: wss://meshtastic.local#insecure"
         )
 
     def test_rejects_missing_ca_file(self):

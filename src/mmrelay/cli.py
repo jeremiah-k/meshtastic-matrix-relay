@@ -1242,6 +1242,12 @@ def _is_valid_websocket_url(url: str) -> bool:
     if parts.username is not None or parts.password is not None:
         return False
 
+    # Query strings and fragments are not part of a WebSocket endpoint; the
+    # client library's PhoneAPI URL handling rejects them at connect time,
+    # where a rejection would surface as an endless connect retry loop
+    if parts.query or parts.fragment:
+        return False
+
     if port == 0:
         return False
 
@@ -1690,6 +1696,7 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                         print(
                             "   Embedded credentials (user:pass@host) are not supported"
                         )
+                        print("   Query strings and fragments are not supported")
                         return False
 
                     websocket_ca = meshtastic_section.get(CONFIG_KEY_WEBSOCKET_CA)

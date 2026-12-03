@@ -168,7 +168,9 @@ Behavior notes:
 
 - `websocket_url` must be a `ws://` or `wss://` URL with a host. Embedded
   credentials (`user:pass@host`) are rejected; the radio's WebSocket API has no
-  user/password layer for them to authenticate against.
+  user/password layer for them to authenticate against. Query strings
+  (`?token=...`) and fragments (`#...`) are also rejected; the client resolves
+  the PhoneAPI path itself.
 - `websocket_ca` is optional and only applies to `wss://` URLs; it must point to
   a readable PEM file. Supplying it replaces the system trust store for this
   connection: while it is set, certificates issued by any other authority fail
