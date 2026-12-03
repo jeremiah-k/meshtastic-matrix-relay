@@ -77,6 +77,7 @@ from mmrelay.constants.network import (
     CONNECTION_TYPE_NETWORK,
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_TCP,
+    CONNECTION_TYPE_WEBSOCKET,
     MAX_HOSTNAME_LABEL_LENGTH,
     MAX_HOSTNAME_LENGTH,
     MESHTASTIC_CHANNEL_MAX,
@@ -1475,7 +1476,7 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                     print("   You need to configure Meshtastic connection settings.")
                     print("   Example:")
                     print("     meshtastic:")
-                    print("       connection_type: tcp  # or 'serial' or 'ble'")
+                    print("       connection_type: tcp  # serial, ble, or websocket")
                     print("       host: meshtastic.local")
                     print("       broadcast_enabled: true")
                     return False
@@ -1483,7 +1484,9 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                 meshtastic_section = config[CONFIG_SECTION_MESHTASTIC]
                 if "connection_type" not in meshtastic_section:
                     print("Error: Missing 'connection_type' in 'meshtastic' section")
-                    print("   Add connection_type: 'tcp', 'serial', or 'ble'")
+                    print(
+                        "   Add connection_type: 'tcp', 'serial', 'ble', or 'websocket'"
+                    )
                     return False
 
                 connection_type = meshtastic_section[CONFIG_KEY_CONNECTION_TYPE]
@@ -1491,12 +1494,13 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                     CONNECTION_TYPE_TCP,
                     CONNECTION_TYPE_SERIAL,
                     CONNECTION_TYPE_BLE,
+                    CONNECTION_TYPE_WEBSOCKET,
                     CONNECTION_TYPE_NETWORK,
                 ]:
                     print(
                         f"Error: Invalid 'connection_type': {connection_type}. Must be "
                         f"'{CONNECTION_TYPE_TCP}', '{CONNECTION_TYPE_SERIAL}', '{CONNECTION_TYPE_BLE}'"
-                        f" or '{CONNECTION_TYPE_NETWORK}' (deprecated)"
+                        f", '{CONNECTION_TYPE_WEBSOCKET}', or '{CONNECTION_TYPE_NETWORK}' (deprecated)"
                     )
                     return False
 
@@ -1510,6 +1514,18 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                     )
 
                 # Check connection-specific fields
+                if connection_type == CONNECTION_TYPE_WEBSOCKET:
+                    from mmrelay.meshtastic.websocket import (
+                        WebSocketConfigurationError,
+                        websocket_settings,
+                    )
+
+                    try:
+                        websocket_settings(meshtastic_section)
+                    except WebSocketConfigurationError as err:
+                        print(f"Error: {err}")
+                        return False
+
                 if (
                     connection_type == CONNECTION_TYPE_SERIAL
                     and CONFIG_KEY_SERIAL_PORT not in meshtastic_section

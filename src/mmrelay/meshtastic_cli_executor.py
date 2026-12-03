@@ -191,6 +191,8 @@ DENY_REASONS: dict[str, str] = {
     "export_config": "local-node only",
     "export_format": "local-node only",
     "host": "a connection flag; the relay's own connection is used",
+    "websocket": "a connection flag; the relay's own connection is used",
+    "websocket_ca": "a connection flag; the relay's own connection is used",
     "info": "local-node only; use --get",
     "json": "only valid with field-listing commands",
     "listen": "interactive or long-running",

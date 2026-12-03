@@ -32,11 +32,17 @@ from mmrelay.constants.network import (
     CONNECTION_TYPE_NETWORK,
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_TCP,
+    CONNECTION_TYPE_WEBSOCKET,
     DEFAULT_MESHTASTIC_OPERATION_TIMEOUT,
     DEFAULT_MESHTASTIC_TIMEOUT,
     DEFAULT_TCP_PORT,
 )
 from mmrelay.meshtastic.cancellation import construct_interface
+from mmrelay.meshtastic.websocket import (
+    WebSocketConfigurationError,
+    websocket_factory,
+    websocket_settings,
+)
 
 __all__ = [
     "_connect_meshtastic_impl",
@@ -694,7 +700,7 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
     force_connect: bool = False,
 ) -> Any:
     """
-    Establishes a Meshtastic client connection using the configured connection type (serial, BLE, or TCP).
+    Establishes a Meshtastic client connection using the configured radio transport.
 
     On success updates the module-level client state (meshtastic_client), may update matrix_rooms when a config is provided, and subscribes to meshtastic receive and connection-lost events once for the process lifetime. Honors shutdown and reconnect state and will respect `force_connect` to replace an existing connection.
 
@@ -841,6 +847,21 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
     # meshtastic.timeout defaults to 300s and is used for mesh operations; reusing it
     # here can stall startup for minutes when BlueZ/DBus creation hangs.
     ble_create_timeout_secs = create_timeout_floor_secs
+
+    websocket = None
+    if connection_type == CONNECTION_TYPE_WEBSOCKET:
+        try:
+            url, tls_context = websocket_settings(meshtastic_settings)
+            websocket = functools.partial(
+                construct_interface,
+                websocket_factory(),
+                url,
+                tlsContext=tls_context,
+                timeout=configured_timeout_arg,
+            )
+        except WebSocketConfigurationError as err:
+            facade.logger.error("%s", err)
+            return None
 
     while (
         not successful
@@ -1581,6 +1602,10 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 else:
                     facade.logger.error("No BLE address provided.")
                     return None
+
+            elif websocket is not None:
+                facade.logger.info("Connecting to the configured WebSocket PhoneAPI")
+                client = websocket()
 
             elif connection_type == CONNECTION_TYPE_TCP:
                 # TCP connection

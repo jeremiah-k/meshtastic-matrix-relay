@@ -224,6 +224,26 @@ DEBUG:meshtastic:Sending packet to device
 DEBUG:meshtastic.ble_interface:BLE characteristic write completed
 ```
 
+## Radio WebSocket connection
+
+WebSocket connects to the PhoneAPI on the web listener of a supported ESP32
+firmware build or meshtasticd. Use firmware with PhoneAPI WebSocket support,
+such as 2.8.3 alpha. Use the web listener port in the URL. A bare URL selects
+`/api/v1/ws`.
+
+For a checkout, run `uv sync --locked --extra websocket`, then configure:
+
+```yaml
+meshtastic:
+  connection_type: websocket
+  websocket_url: wss://radio.example:9443/api/v1/ws
+  websocket_ca: /etc/mmrelay/radio-ca.pem
+```
+
+For `wss://`, MMRelay verifies the certificate and hostname. Omit
+`websocket_ca` to use the system trust store, or supply a PEM CA file
+that the relay process can read. Use `ws://` only on a trusted network.
+
 ## Environment Variable Overrides
 
 > **Note**: Environment variables are provided for advanced deployment scenarios and are **not recommended for most users**. The config.yaml approach is simpler, more maintainable, and easier to troubleshoot. Use environment variables only when you have specific deployment requirements that cannot be met with config.yaml.
@@ -255,7 +275,9 @@ The `MMRELAY_MATRIX_*` variables (HOMESERVER, BOT_USER_ID, PASSWORD, ACCESS_TOKE
 
 #### Meshtastic Connection Settings
 
-- **`MMRELAY_MESHTASTIC_CONNECTION_TYPE`**: Connection method (`tcp`, `serial`, or `ble`)
+- **`MMRELAY_MESHTASTIC_CONNECTION_TYPE`**: Connection method (`tcp`, `serial`, `ble`, or `websocket`)
+- **`MMRELAY_MESHTASTIC_WEBSOCKET_URL`**: WebSocket PhoneAPI URL (for `websocket` connections)
+- **`MMRELAY_MESHTASTIC_WEBSOCKET_CA`**: Optional PEM CA file (for `wss://` URLs)
 - **`MMRELAY_MESHTASTIC_HOST`**: TCP host address (for `tcp` connections)
 - **`MMRELAY_MESHTASTIC_PORT`**: TCP port number (for `tcp` connections, default: 4403)
 - **`MMRELAY_MESHTASTIC_SERIAL_PORT`**: Serial device path (for `serial` connections, e.g., `/dev/ttyUSB0`)
@@ -316,7 +338,9 @@ Use environment variables **only** when:
 | `MMRELAY_MATRIX_BOT_USER_ID`                 | `matrix.bot_user_id`                 | string  | Matrix bot user ID                                                                                                   |
 | `MMRELAY_MATRIX_PASSWORD`                    | `matrix.password`                    | string  | Matrix password (prefer `mmrelay auth login`)                                                                        |
 | `MMRELAY_MATRIX_ACCESS_TOKEN`                | `matrix.access_token`                | string  | Matrix access token (prefer `mmrelay auth login`)                                                                    |
-| `MMRELAY_MESHTASTIC_CONNECTION_TYPE`         | `meshtastic.connection_type`         | string  | Connection method (`tcp`, `serial`, `ble`)                                                                           |
+| `MMRELAY_MESHTASTIC_CONNECTION_TYPE`         | `meshtastic.connection_type`         | string  | Connection method (`tcp`, `serial`, `ble`, `websocket`)                                                                           |
+| `MMRELAY_MESHTASTIC_WEBSOCKET_URL`           | `meshtastic.websocket_url`           | string  | WebSocket PhoneAPI URL |
+| `MMRELAY_MESHTASTIC_WEBSOCKET_CA`            | `meshtastic.websocket_ca`            | string  | Optional PEM CA file for `wss://` |
 | `MMRELAY_MESHTASTIC_HOST`                    | `meshtastic.host`                    | string  | TCP host address                                                                                                     |
 | `MMRELAY_MESHTASTIC_PORT`                    | `meshtastic.port`                    | integer | TCP port (default: 4403)                                                                                             |
 | `MMRELAY_MESHTASTIC_SERIAL_PORT`             | `meshtastic.serial_port`             | string  | Serial device path                                                                                                   |

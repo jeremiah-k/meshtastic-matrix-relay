@@ -1176,10 +1176,20 @@ _MESHTASTIC_ENV_VAR_MAPPINGS: list[dict[str, Any]] = [
         "env_var": "MMRELAY_MESHTASTIC_CONNECTION_TYPE",
         "config_key": "connection_type",
         "type": "enum",
-        "valid_values": ("tcp", "serial", "ble"),
+        "valid_values": ("tcp", "serial", "ble", "websocket"),
         "transform": lambda x: x.lower(),
     },
     {"env_var": "MMRELAY_MESHTASTIC_HOST", "config_key": "host", "type": "string"},
+    {
+        "env_var": "MMRELAY_MESHTASTIC_WEBSOCKET_URL",
+        "config_key": "websocket_url",
+        "type": "string",
+    },
+    {
+        "env_var": "MMRELAY_MESHTASTIC_WEBSOCKET_CA",
+        "config_key": "websocket_ca",
+        "type": "string",
+    },
     {
         "env_var": "MMRELAY_MESHTASTIC_PORT",
         "config_key": "port",

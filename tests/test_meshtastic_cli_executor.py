@@ -374,6 +374,8 @@ def test_modifiers_alone_are_not_verbs(dest: str) -> None:
     ("extra", "reason"),
     [
         ("--host radio.local", "connection flag"),
+        ("--websocket wss://radio.example", "connection flag"),
+        ("--websocket-ca /tmp/ca.pem", "connection flag"),
         ("--sendtext hi", "relay itself"),
         ("--nodes", "local-node only"),
         ("--info", "local-node only"),
