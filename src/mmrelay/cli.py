@@ -13,6 +13,7 @@ import os
 import platform
 import shutil
 import sys
+import urllib.parse
 from collections.abc import Mapping
 from typing import Any
 
@@ -73,10 +74,13 @@ from mmrelay.constants.network import (
     CONFIG_KEY_CONNECTION_TYPE,
     CONFIG_KEY_HOST,
     CONFIG_KEY_SERIAL_PORT,
+    CONFIG_KEY_WEBSOCKET_CA,
+    CONFIG_KEY_WEBSOCKET_URL,
     CONNECTION_TYPE_BLE,
     CONNECTION_TYPE_NETWORK,
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_TCP,
+    CONNECTION_TYPE_WEBSOCKET,
     MAX_HOSTNAME_LABEL_LENGTH,
     MAX_HOSTNAME_LENGTH,
     MESHTASTIC_CHANNEL_MAX,
@@ -1204,6 +1208,62 @@ def _is_valid_ble_address(address: str) -> bool:
     return False
 
 
+def _is_valid_websocket_url(url: str) -> bool:
+    """
+    Validate that the URL is a ws:// or wss:// WebSocket endpoint with a host.
+
+    Args:
+        url (str): WebSocket URL to validate
+
+    Returns:
+        bool: True if the URL format is valid, False otherwise
+    """
+    if not isinstance(url, str) or not url:
+        return False
+
+    # Control characters and whitespace make the URL unusable as a transport
+    # endpoint and can hide the real host from the reader
+    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
+        return False
+
+    try:
+        parts = urllib.parse.urlsplit(url)
+        port = parts.port  # Accessing .port raises ValueError on invalid syntax
+    except ValueError:
+        return False
+
+    if parts.scheme not in ("ws", "wss"):
+        return False
+
+    if not parts.hostname:
+        return False
+
+    # Embedded credentials would leak secrets into configuration files and logs
+    if parts.username is not None or parts.password is not None:
+        return False
+
+    if port == 0:
+        return False
+
+    return True
+
+
+def _is_valid_websocket_ca(ca_path: str) -> bool:
+    """
+    Validate that the CA path points to a readable file.
+
+    Args:
+        ca_path (str): Certificate authority file path to validate
+
+    Returns:
+        bool: True if the path is a readable file, False otherwise
+    """
+    if not isinstance(ca_path, str) or not ca_path:
+        return False
+
+    return os.path.isfile(ca_path) and os.access(ca_path, os.R_OK)
+
+
 def check_config(args: argparse.Namespace | None = None) -> bool:
     """
     Validate the application's YAML configuration along with required Matrix and Meshtastic settings.
@@ -1475,7 +1535,9 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                     print("   You need to configure Meshtastic connection settings.")
                     print("   Example:")
                     print("     meshtastic:")
-                    print("       connection_type: tcp  # or 'serial' or 'ble'")
+                    print(
+                        "       connection_type: tcp  # or 'serial', 'ble', or 'websocket'"
+                    )
                     print("       host: meshtastic.local")
                     print("       broadcast_enabled: true")
                     return False
@@ -1483,7 +1545,9 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                 meshtastic_section = config[CONFIG_SECTION_MESHTASTIC]
                 if "connection_type" not in meshtastic_section:
                     print("Error: Missing 'connection_type' in 'meshtastic' section")
-                    print("   Add connection_type: 'tcp', 'serial', or 'ble'")
+                    print(
+                        "   Add connection_type: 'tcp', 'serial', 'ble', or 'websocket'"
+                    )
                     return False
 
                 connection_type = meshtastic_section[CONFIG_KEY_CONNECTION_TYPE]
@@ -1491,12 +1555,13 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                     CONNECTION_TYPE_TCP,
                     CONNECTION_TYPE_SERIAL,
                     CONNECTION_TYPE_BLE,
+                    CONNECTION_TYPE_WEBSOCKET,
                     CONNECTION_TYPE_NETWORK,
                 ]:
                     print(
                         f"Error: Invalid 'connection_type': {connection_type}. Must be "
-                        f"'{CONNECTION_TYPE_TCP}', '{CONNECTION_TYPE_SERIAL}', '{CONNECTION_TYPE_BLE}'"
-                        f" or '{CONNECTION_TYPE_NETWORK}' (deprecated)"
+                        f"'{CONNECTION_TYPE_TCP}', '{CONNECTION_TYPE_SERIAL}', '{CONNECTION_TYPE_BLE}',"
+                        f" '{CONNECTION_TYPE_WEBSOCKET}' or '{CONNECTION_TYPE_NETWORK}' (deprecated)"
                     )
                     return False
 
@@ -1594,6 +1659,59 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                             "   Find MAC/name with: meshtastic --ble-scan (requires pipx install 'mmrelay[ble]')"
                         )
                         return False
+
+                if connection_type == CONNECTION_TYPE_WEBSOCKET:
+                    if CONFIG_KEY_WEBSOCKET_URL not in meshtastic_section:
+                        print(
+                            "Error: Missing 'websocket_url' for 'websocket' connection type"
+                        )
+                        print(
+                            "   Add websocket_url with your radio's WebSocket endpoint:"
+                        )
+                        print("     meshtastic:")
+                        print("       connection_type: websocket")
+                        print(
+                            "       websocket_url: ws://meshtastic.local  # or wss:// with websocket_ca"
+                        )
+                        return False
+
+                    websocket_url = meshtastic_section[CONFIG_KEY_WEBSOCKET_URL]
+                    if not _is_valid_websocket_url(websocket_url):
+                        print(f"Error: Invalid 'websocket_url' value: {websocket_url}")
+                        print(
+                            "   websocket_url must be a ws:// or wss:// URL with a host:"
+                        )
+                        print(
+                            "     websocket_url: ws://192.168.1.100  # Plain WebSocket"
+                        )
+                        print(
+                            "     websocket_url: wss://meshtastic.local  # TLS WebSocket"
+                        )
+                        print(
+                            "   Embedded credentials (user:pass@host) are not supported"
+                        )
+                        return False
+
+                    websocket_ca = meshtastic_section.get(CONFIG_KEY_WEBSOCKET_CA)
+                    if websocket_ca is not None:
+                        if not _is_valid_websocket_ca(websocket_ca):
+                            print(
+                                f"Error: Invalid 'websocket_ca' value: {websocket_ca}"
+                            )
+                            print(
+                                "   websocket_ca must be a readable PEM certificate file path:"
+                            )
+                            print("     websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
+                            return False
+                        if urllib.parse.urlsplit(websocket_url).scheme != "wss":
+                            print(
+                                "Error: 'websocket_ca' is only used with 'wss://' websocket_url values"
+                            )
+                            print("   Either use a wss:// URL or remove websocket_ca:")
+                            print("       connection_type: websocket")
+                            print("       websocket_url: wss://meshtastic.local")
+                            print("       websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
+                            return False
 
                 health_check = meshtastic_section.get(CONFIG_KEY_HEALTH_CHECK)
                 if health_check is not None:

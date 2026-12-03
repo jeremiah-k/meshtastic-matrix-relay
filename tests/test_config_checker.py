@@ -1214,7 +1214,9 @@ class TestConfigChecker(unittest.TestCase):
         mock_print.assert_any_call(
             "Error: Missing 'connection_type' in 'meshtastic' section"
         )
-        mock_print.assert_any_call("   Add connection_type: 'tcp', 'serial', or 'ble'")
+        mock_print.assert_any_call(
+            "   Add connection_type: 'tcp', 'serial', 'ble', or 'websocket'"
+        )
 
     @patch("mmrelay.cli.parse_arguments")
     @patch("mmrelay.cli.get_config_paths")
@@ -1254,7 +1256,7 @@ class TestConfigChecker(unittest.TestCase):
 
         self.assertFalse(result)
         mock_print.assert_any_call(
-            "Error: Invalid 'connection_type': invalid_type. Must be 'tcp', 'serial', 'ble' or 'network' (deprecated)"
+            "Error: Invalid 'connection_type': invalid_type. Must be 'tcp', 'serial', 'ble', 'websocket' or 'network' (deprecated)"
         )
 
     @patch("mmrelay.cli.parse_arguments")
