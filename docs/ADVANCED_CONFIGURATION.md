@@ -174,7 +174,9 @@ Behavior notes:
 - `websocket_ca` is optional and only applies to `wss://` URLs; it must point to
   a readable PEM file. Supplying it replaces the system trust store for this
   connection: while it is set, certificates issued by any other authority fail
-  verification. It has no effect on `ws://` URLs, where no TLS runs at all.
+  verification. Pairing it with a `ws://` URL is a configuration error; the
+  relay refuses to connect rather than communicate over plaintext while a CA
+  is configured.
 - The WebSocket endpoint serves a single client at a time. When another client
   takes the slot, the radio ends the session and mmrelay reconnects through its
   normal lost-connection path.

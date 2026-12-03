@@ -1718,10 +1718,18 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                             cafile=str(websocket_ca)
                         )
                     else:
-                        facade.logger.warning(
-                            "Ignoring websocket_ca %r: it is only used with wss:// websocket_url values",
-                            websocket_ca,
+                        # `mmrelay check` rejects this pairing, but startup does
+                        # not run the configuration check. Connecting over
+                        # plaintext ws:// while a CA is configured would drop
+                        # the TLS the operator believes is in place, and
+                        # retrying cannot repair the configuration.
+                        facade.logger.error(
+                            "'websocket_ca' is only used with 'wss://' websocket_url "
+                            "values, but websocket_url is %r. Use wss:// or remove "
+                            "websocket_ca from the configuration.",
+                            websocket_url,
                         )
+                        return None
 
                 facade.logger.info(f"Connecting to WebSocket endpoint {websocket_url}")
 

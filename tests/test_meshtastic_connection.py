@@ -1976,25 +1976,33 @@ class TestWebsocketConnection:
         mock_context.assert_called_once_with(cafile=str(ca_path))
         assert stub_class.call_args.kwargs["tlsContext"] is sentinel_context
 
-    def test_ca_with_ws_url_is_ignored_without_tls_context(self, tmp_path):
+    def test_ca_with_ws_url_is_rejected_without_retry(self, tmp_path):
+        # A CA paired with a plaintext ws:// URL is a configuration error:
+        # `mmrelay check` rejects it, and the runtime must refuse the
+        # connection instead of silently dropping the configured CA.
         ca_path = tmp_path / "meshtastic-ca.pem"
         ca_path.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
-        client = self._successful_client()
-        stub_class = MagicMock(return_value=client)
-        config = self._websocket_config(websocket_ca=str(ca_path))
+        stub_class = MagicMock()
+        config = self._websocket_config(
+            websocket_ca=str(ca_path), retries=0  # 0 means infinite retries
+        )
         with (
             patch(
                 "mmrelay.meshtastic.connection.ssl.create_default_context"
             ) as mock_context,
+            patch.object(mu.time, "sleep") as mock_sleep,
             patch.object(mu, "logger") as mock_logger,
         ):
             result = self._connect_with_module(
                 _make_websocket_module(stub_class), config
             )
-        assert result is client
+        assert result is None
         mock_context.assert_not_called()
-        assert stub_class.call_args.kwargs["tlsContext"] is None
-        mock_logger.warning.assert_called_once()
+        stub_class.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert "'websocket_ca' is only used with 'wss://' websocket_url" in error_text
+        mock_logger.warning.assert_not_called()
 
     def test_missing_websocket_url_returns_none(self):
         from mmrelay.meshtastic.connection import _connect_meshtastic_impl
