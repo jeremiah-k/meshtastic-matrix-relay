@@ -42,6 +42,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+websocket = ["mtjk[websocket]==2.7.11.post14"]
 e2e = ["mindroom-nio[e2e]==1.4.2"]
 test = [
   "coverage==7.17.4",
@@ -85,3 +86,7 @@ where = ["src"]
 # revision uv.lock requires.
 [tool.uv]
 required-version = ">=0.12.22"
+
+# Development pin until the SDK publishes WebSocket PhoneAPI support.
+[tool.uv.sources]
+mtjk = { git = "https://github.com/jeremiah-k/mtjk.git", rev = "81415258bfcbb00d21288da906eecd6c1646c661" }
