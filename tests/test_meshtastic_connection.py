@@ -1,17 +1,27 @@
 from __future__ import annotations
 
 import os
+import sys
 from concurrent.futures import Future
+from types import ModuleType
 from typing import Any, Callable
 from unittest.mock import ANY, MagicMock, patch
 
 import pytest
+from meshtastic.stream_interface import StreamInterface
 
 import mmrelay.meshtastic_utils as mu
 
 
 def _stop_retry_and_mark_shutdown(_seconds: float) -> None:
     mu.shutting_down = True
+
+
+def _make_websocket_module(interface_class: Any) -> ModuleType:
+    """Build a stand-in for the client library's websocket_interface module."""
+    module = ModuleType("meshtastic.websocket_interface")
+    module.WebSocketInterface = interface_class  # type: ignore[attr-defined]
+    return module
 
 
 @pytest.mark.usefixtures("reset_meshtastic_globals")
@@ -1886,3 +1896,258 @@ def test_probe_timer_unexpected_error_releases_owner_and_propagates(
             MagicMock(), connection_type="serial", active_config={}
         )
     assert mu._pending_connect_time_probe_timer is None
+
+
+@pytest.mark.usefixtures("reset_meshtastic_globals")
+class TestWebsocketConnection:
+    """WebSocket transport dispatch, dependency gaps, and reconnect."""
+
+    # The dependency hint names the transport module the library must provide.
+    DEPENDENCY_HINT_FRAGMENT = "meshtastic.websocket_interface"
+
+    @staticmethod
+    def _websocket_config(**overrides: Any) -> dict[str, Any]:
+        section: dict[str, Any] = {
+            "connection_type": "websocket",
+            "websocket_url": "ws://meshtastic.local",
+            "retries": 1,
+            "timeout": 42,
+        }
+        section.update(overrides)
+        return {"meshtastic": section}
+
+    @staticmethod
+    def _successful_client() -> MagicMock:
+        client = MagicMock()
+        client.getMyNodeInfo.return_value = {
+            "user": {"shortName": "test", "hwModel": "test"}
+        }
+        return client
+
+    def _connect_with_module(
+        self, stub_module: ModuleType | None, config: dict[str, Any]
+    ) -> Any:
+        from mmrelay.meshtastic.connection import _connect_meshtastic_impl
+
+        with (
+            patch.dict(sys.modules, {"meshtastic.websocket_interface": stub_module}),
+            patch(
+                "mmrelay.meshtastic_utils._get_device_metadata",
+                return_value={"firmware_version": "2.8.1", "success": True},
+            ),
+            patch("mmrelay.meshtastic_utils.pub.sendMessage"),
+        ):
+            mu.config = config
+            mu.shutting_down = False
+            mu.reconnecting = False
+            mu.meshtastic_client = None
+            mu.meshtastic_iface = None
+            return _connect_meshtastic_impl()
+
+    def test_constructs_interface_with_url_and_timeout(self):
+        client = self._successful_client()
+        stub_class = MagicMock(return_value=client)
+        result = self._connect_with_module(
+            _make_websocket_module(stub_class), self._websocket_config()
+        )
+        assert result is client
+        kwargs = stub_class.call_args.kwargs
+        assert kwargs["url"] == "ws://meshtastic.local"
+        assert kwargs["timeout"] == 42
+        assert kwargs["tlsContext"] is None
+
+    def test_wss_url_with_ca_builds_tls_context(self, tmp_path):
+        ca_path = tmp_path / "meshtastic-ca.pem"
+        ca_path.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        client = self._successful_client()
+        stub_class = MagicMock(return_value=client)
+        config = self._websocket_config(
+            websocket_url="wss://meshtastic.local", websocket_ca=str(ca_path)
+        )
+        sentinel_context = object()
+        with patch(
+            "mmrelay.meshtastic.connection.ssl.create_default_context",
+            return_value=sentinel_context,
+        ) as mock_context:
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is client
+        mock_context.assert_called_once_with(cafile=str(ca_path))
+        assert stub_class.call_args.kwargs["tlsContext"] is sentinel_context
+
+    def test_ca_with_ws_url_is_ignored_without_tls_context(self, tmp_path):
+        ca_path = tmp_path / "meshtastic-ca.pem"
+        ca_path.write_text("-----BEGIN CERTIFICATE-----\n", encoding="utf-8")
+        client = self._successful_client()
+        stub_class = MagicMock(return_value=client)
+        config = self._websocket_config(websocket_ca=str(ca_path))
+        with (
+            patch(
+                "mmrelay.meshtastic.connection.ssl.create_default_context"
+            ) as mock_context,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is client
+        mock_context.assert_not_called()
+        assert stub_class.call_args.kwargs["tlsContext"] is None
+        mock_logger.warning.assert_called_once()
+
+    def test_missing_websocket_url_returns_none(self):
+        from mmrelay.meshtastic.connection import _connect_meshtastic_impl
+
+        mu.config = {"meshtastic": {"connection_type": "websocket", "retries": 1}}
+        mu.shutting_down = False
+        mu.reconnecting = False
+        mu.meshtastic_client = None
+        mu.meshtastic_iface = None
+        result = _connect_meshtastic_impl()
+        assert result is None
+
+    def test_missing_module_is_fatal_without_retry(self):
+        # The transport module is absent from the client library. sys.modules
+        # pinned to None forces the import failure regardless of which
+        # client-library version is installed.
+        with (
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                None,
+                self._websocket_config(retries=0),  # 0 means infinite retries
+            )
+        assert result is None
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert self.DEPENDENCY_HINT_FRAGMENT in error_text
+
+    def test_plain_import_error_at_construction_is_fatal_without_retry(self):
+        # A broken installation can surface after the module imports: the
+        # constructor raises a plain ImportError for the absent dependency.
+        stub_class = MagicMock(side_effect=ImportError("No module named 'websockets'"))
+        with (
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class),
+                self._websocket_config(retries=0),  # 0 means infinite retries
+            )
+        assert result is None
+        stub_class.assert_called_once()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert self.DEPENDENCY_HINT_FRAGMENT in error_text
+
+    def test_hybrid_import_error_at_construction_is_fatal_without_retry(self):
+        # The library may raise a guard class that inherits from both
+        # ImportError and its stream-interface error base; matched by type.
+        class HybridTransportError(ImportError, StreamInterface.StreamInterfaceError):
+            """Mirror of an upstream guard that subclasses both bases."""
+
+        stub_class = MagicMock(
+            side_effect=HybridTransportError("websocket transport unavailable")
+        )
+        with (
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class),
+                self._websocket_config(retries=0),  # 0 means infinite retries
+            )
+        assert result is None
+        stub_class.assert_called_once()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert self.DEPENDENCY_HINT_FRAGMENT in error_text
+
+    def test_radio_side_construction_error_stays_retryable(self):
+        # A stream-interface error that is not an ImportError is a radio-side
+        # failure, not a broken installation, and keeps the retry path.
+        stub_class = MagicMock(
+            side_effect=StreamInterface.StreamInterfaceError(
+                "connect() called without an active stream"
+            )
+        )
+        with (
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), self._websocket_config()
+            )
+        assert result is None
+        # The generic retry path consumed the retry budget: two attempts,
+        # one backoff sleep, and no dependency remediation message.
+        assert stub_class.call_count == 2
+        mock_sleep.assert_called_once()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert self.DEPENDENCY_HINT_FRAGMENT not in error_text
+
+    def test_reconnect_after_lost_rebuilds_websocket_interface(self):
+        from mmrelay.meshtastic.connection import _connect_meshtastic_impl
+        from mmrelay.meshtastic.events import on_lost_meshtastic_connection
+        from mmrelay.meshtastic_utils import connect_meshtastic
+
+        client_first = self._successful_client()
+        client_second = self._successful_client()
+        stub_class = MagicMock(side_effect=[client_first, client_second])
+        stub_module = _make_websocket_module(stub_class)
+        config = self._websocket_config()
+
+        mu.config = config
+        mu.shutting_down = False
+        mu.reconnecting = False
+        mu.meshtastic_client = None
+        mu.meshtastic_iface = None
+        mu._ble_future = None
+        mu._ble_future_address = None
+        mu._ble_executor_degraded_addresses = set()
+
+        with (
+            patch.dict(sys.modules, {"meshtastic.websocket_interface": stub_module}),
+            patch(
+                "mmrelay.meshtastic_utils._get_device_metadata",
+                return_value={"firmware_version": "2.8.1", "success": True},
+            ),
+            patch("mmrelay.meshtastic_utils.pub.sendMessage"),
+        ):
+            first = _connect_meshtastic_impl()
+            assert first is client_first
+
+            # A lost connection tears down the client and schedules reconnect.
+            mock_loop = MagicMock()
+            mock_loop.is_closed.return_value = False
+            mock_loop.is_running.return_value = True
+            mu.event_loop = mock_loop
+            scheduled_reconnect_task = MagicMock()
+
+            def _schedule_coroutine(coro, _loop):
+                coro.close()
+                return scheduled_reconnect_task
+
+            with (
+                patch.object(mu, "_disconnect_ble_interface"),
+                patch.object(mu, "reset_executor_degraded_state"),
+                patch.object(
+                    mu.asyncio,
+                    "run_coroutine_threadsafe",
+                    side_effect=_schedule_coroutine,
+                ),
+            ):
+                on_lost_meshtastic_connection(interface=first)
+            assert mu.reconnecting is True
+            assert mu.meshtastic_client is None
+
+            # The reconnect coroutine calls connect_meshtastic(config, True),
+            # which must dispatch through the websocket branch again.
+            reconnected = connect_meshtastic(passed_config=config, force_connect=True)
+        assert reconnected is client_second
+        assert reconnected is not first
+        assert stub_class.call_count == 2
+        assert stub_class.call_args.kwargs["url"] == "ws://meshtastic.local"
+        mu.reconnecting = False
