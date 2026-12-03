@@ -11,6 +11,7 @@ from typing import Final
 CONNECTION_TYPE_TCP: Final[str] = "tcp"
 CONNECTION_TYPE_SERIAL: Final[str] = "serial"
 CONNECTION_TYPE_BLE: Final[str] = "ble"
+CONNECTION_TYPE_WEBSOCKET: Final[str] = "websocket"
 CONNECTION_TYPE_NETWORK: Final[str] = (
     "network"  # DEPRECATED: Legacy alias for tcp, use CONNECTION_TYPE_TCP instead
 )
@@ -22,6 +23,8 @@ CONFIG_KEY_HOST: Final[str] = "host"
 CONFIG_KEY_CONNECTION_TYPE: Final[str] = "connection_type"
 CONFIG_KEY_TIMEOUT: Final[str] = "timeout"
 CONFIG_KEY_PORT: Final[str] = "port"
+CONFIG_KEY_WEBSOCKET_URL: Final[str] = "websocket_url"
+CONFIG_KEY_WEBSOCKET_CA: Final[str] = "websocket_ca"
 
 # Meshtastic TCP defaults
 DEFAULT_TCP_PORT: Final[int] = 4403

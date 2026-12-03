@@ -47,6 +47,7 @@ from mmrelay.constants.network import (
     CONNECTION_TYPE_BLE,
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_TCP,
+    CONNECTION_TYPE_WEBSOCKET,
     DEFAULT_TCP_PORT,
 )
 from mmrelay.constants.queue import DEFAULT_MESSAGE_DELAY
@@ -634,6 +635,8 @@ class TestMeshtasticEnvironmentVariables(unittest.TestCase):
             "MMRELAY_MESHTASTIC_PORT",
             "MMRELAY_MESHTASTIC_SERIAL_PORT",
             "MMRELAY_MESHTASTIC_BLE_ADDRESS",
+            "MMRELAY_MESHTASTIC_WEBSOCKET_URL",
+            "MMRELAY_MESHTASTIC_WEBSOCKET_CA",
             "MMRELAY_MESHTASTIC_BROADCAST_ENABLED",
             "MMRELAY_MESHTASTIC_MESHNET_NAME",
             "MMRELAY_MESHTASTIC_MESSAGE_DELAY",
@@ -688,6 +691,33 @@ class TestMeshtasticEnvironmentVariables(unittest.TestCase):
         self.assertIsNotNone(config)
         self.assertEqual(config["connection_type"], CONNECTION_TYPE_BLE)
         self.assertEqual(config["ble_address"], "AA:BB:CC:DD:EE:FF")
+
+    def test_load_meshtastic_websocket_config(self):
+        """Test loading WebSocket Meshtastic configuration."""
+        os.environ["MMRELAY_MESHTASTIC_CONNECTION_TYPE"] = CONNECTION_TYPE_WEBSOCKET
+        os.environ["MMRELAY_MESHTASTIC_WEBSOCKET_URL"] = (
+            "wss://meshtastic.local/api/v1/ws"
+        )
+        os.environ["MMRELAY_MESHTASTIC_WEBSOCKET_CA"] = "/etc/mmrelay/ca.pem"
+
+        config = load_meshtastic_config_from_env()
+
+        self.assertIsNotNone(config)
+        self.assertEqual(config["connection_type"], CONNECTION_TYPE_WEBSOCKET)
+        self.assertEqual(config["websocket_url"], "wss://meshtastic.local/api/v1/ws")
+        self.assertEqual(config["websocket_ca"], "/etc/mmrelay/ca.pem")
+
+    def test_load_meshtastic_websocket_config_without_ca(self):
+        """Test loading WebSocket Meshtastic configuration without a CA file."""
+        os.environ["MMRELAY_MESHTASTIC_CONNECTION_TYPE"] = CONNECTION_TYPE_WEBSOCKET
+        os.environ["MMRELAY_MESHTASTIC_WEBSOCKET_URL"] = "ws://192.168.1.100"
+
+        config = load_meshtastic_config_from_env()
+
+        self.assertIsNotNone(config)
+        self.assertEqual(config["connection_type"], CONNECTION_TYPE_WEBSOCKET)
+        self.assertEqual(config["websocket_url"], "ws://192.168.1.100")
+        self.assertNotIn("websocket_ca", config)
 
     def test_load_meshtastic_operational_settings(self):
         """Test loading operational Meshtastic settings."""
