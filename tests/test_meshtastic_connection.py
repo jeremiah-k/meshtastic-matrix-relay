@@ -1954,7 +1954,27 @@ class TestWebsocketConnection:
         kwargs = stub_class.call_args.kwargs
         assert kwargs["url"] == "ws://meshtastic.local"
         assert kwargs["timeout"] == 42
+        assert kwargs["connectTimeout"] == 10.0
         assert kwargs["tlsContext"] is None
+
+    def test_connect_timeout_is_capped_at_ten_seconds(self):
+        client = self._successful_client()
+        stub_class = MagicMock(return_value=client)
+        result = self._connect_with_module(
+            _make_websocket_module(stub_class),
+            self._websocket_config(timeout=3600),
+        )
+        assert result is client
+        assert stub_class.call_args.kwargs["connectTimeout"] == 10.0
+
+    def test_connect_timeout_never_exceeds_operation_timeout(self):
+        client = self._successful_client()
+        stub_class = MagicMock(return_value=client)
+        result = self._connect_with_module(
+            _make_websocket_module(stub_class), self._websocket_config(timeout=2)
+        )
+        assert result is client
+        assert stub_class.call_args.kwargs["connectTimeout"] == 2.0
 
     def test_wss_url_with_ca_builds_tls_context(self, tmp_path):
         ca_path = tmp_path / "meshtastic-ca.pem"

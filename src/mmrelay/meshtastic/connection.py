@@ -61,6 +61,11 @@ CONNECT_PROBE_POST_STABILIZATION_DELAY_SECS: float = 2.0
 
 WEBSOCKET_MODULE_NAME: Final[str] = "meshtastic.websocket_interface"
 
+# Upper bound for the client library's WebSocket open handshake, matching its
+# built-in default; the connect path caps it at the configured operation
+# timeout so the handshake never outlives the caller's budget.
+WEBSOCKET_CONNECT_TIMEOUT_SECS: Final[float] = 10.0
+
 # Shown when the installed client library cannot provide the WebSocket
 # transport, whether the module is absent or its session dependency is
 # missing from a broken installation.
@@ -134,6 +139,7 @@ def _construct_websocket_interface(
             interface_class,
             url=websocket_url,
             timeout=timeout,
+            connectTimeout=min(WEBSOCKET_CONNECT_TIMEOUT_SECS, timeout),
             tlsContext=tls_context,
         )
     except ImportError as exc:
