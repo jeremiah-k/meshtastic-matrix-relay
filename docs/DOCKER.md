@@ -366,6 +366,20 @@ services:
 
 **Important:** BLE in Docker only works on Linux hosts. Not supported on Docker Desktop for macOS/Windows.
 
+**WebSocket Connection:**
+
+```yaml
+meshtastic:
+  connection_type: websocket
+  websocket_url: wss://meshtastic.local # ws:// or wss:// radio endpoint
+  #websocket_ca: /etc/mmrelay/meshtastic-ca.pem # Optional for wss:// - CA file that replaces the system trust store
+```
+
+Like TCP, the WebSocket transport opens an outbound connection, so no
+`ports:` mapping or extra capabilities are required. See the
+[Advanced Configuration](ADVANCED_CONFIGURATION.md) notes for endpoint and
+CA behavior.
+
 ## Data Persistence
 
 Uses the same directories as standalone installation:
