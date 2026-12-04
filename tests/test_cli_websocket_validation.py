@@ -1,7 +1,8 @@
 """WebSocket endpoint validation keeps relay configuration honest.
 
 Covers the websocket_url/websocket_ca validators and the check_config
-rules for the 'websocket' connection type.
+rules for the 'websocket' connection type, plus the redaction applied to
+rejected endpoint diagnostics.
 """
 
 import os
@@ -11,7 +12,11 @@ from unittest.mock import MagicMock, mock_open, patch
 
 import pytest
 
-from mmrelay.cli import _is_valid_websocket_ca, _is_valid_websocket_url, check_config
+from mmrelay.cli import _is_valid_websocket_ca, check_config
+from mmrelay.meshtastic.websocket_url import (
+    is_valid_websocket_url,
+    redact_websocket_url,
+)
 
 CONFIG_PATH = "/test/config.yaml"
 WEBSOCKET_CA_HINT = "   websocket_ca must be a readable PEM certificate file path:"
@@ -29,7 +34,7 @@ WEBSOCKET_CA_HINT = "   websocket_ca must be a readable PEM certificate file pat
     ],
 )
 def test_websocket_url_accepts_valid_endpoints(url):
-    assert _is_valid_websocket_url(url)
+    assert is_valid_websocket_url(url)
 
 
 @pytest.mark.parametrize(
@@ -55,12 +60,12 @@ def test_websocket_url_accepts_valid_endpoints(url):
     ],
 )
 def test_websocket_url_rejects_invalid_endpoints(url):
-    assert not _is_valid_websocket_url(url)
+    assert not is_valid_websocket_url(url)
 
 
 def test_websocket_url_rejects_malformed_port():
-    assert not _is_valid_websocket_url("ws://meshtastic.local:notaport")
-    assert not _is_valid_websocket_url("ws://meshtastic.local:0")
+    assert not is_valid_websocket_url("ws://meshtastic.local:notaport")
+    assert not is_valid_websocket_url("ws://meshtastic.local:0")
 
 
 def test_websocket_ca_accepts_readable_file():
@@ -78,6 +83,35 @@ def test_websocket_ca_rejects_missing_or_unreadable_paths():
     assert not _is_valid_websocket_ca("")
     assert not _is_valid_websocket_ca(None)
     assert not _is_valid_websocket_ca(4403)
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("ws://meshtastic.local", "ws://meshtastic.local"),
+        (
+            "wss://meshtastic.local:4403/api/v1/ws",
+            "wss://meshtastic.local:4403/api/v1/ws",
+        ),
+        ("wss://user:pass@meshtastic.local", "wss://***:***@meshtastic.local"),
+        ("ws://user@meshtastic.local", "ws://***:***@meshtastic.local"),
+        (
+            "ws://meshtastic.local/api/v1/ws?token=secret",
+            "ws://meshtastic.local/api/v1/ws?<redacted>",
+        ),
+        ("wss://meshtastic.local#insecure", "wss://meshtastic.local#<redacted>"),
+        (
+            "wss://user:pass@meshtastic.local?token=secret",
+            "wss://***:***@meshtastic.local?<redacted>",
+        ),
+        ("wss://[", "<invalid websocket_url>"),
+        ("", "<invalid websocket_url>"),
+        (4403, "<invalid websocket_url>"),
+        (None, "<invalid websocket_url>"),
+    ],
+)
+def test_redact_websocket_url_masks_secret_parts(raw, expected):
+    assert redact_websocket_url(raw) == expected
 
 
 class TestCheckConfigWebsocketConnection(unittest.TestCase):
@@ -193,8 +227,10 @@ class TestCheckConfigWebsocketConnection(unittest.TestCase):
         result, mock_print = self._run_check_config(config)
         self.assertFalse(result)
         mock_print.assert_any_call(
-            "Error: Invalid 'websocket_url' value: wss://user:pass@meshtastic.local"
+            "Error: Invalid 'websocket_url' value: wss://***:***@meshtastic.local"
         )
+        printed = " ".join(str(call) for call in mock_print.call_args_list)
+        self.assertNotIn("wss://user:pass@meshtastic.local", printed)
 
     def test_rejects_query_string(self):
         config = {
@@ -208,8 +244,10 @@ class TestCheckConfigWebsocketConnection(unittest.TestCase):
         self.assertFalse(result)
         mock_print.assert_any_call(
             "Error: Invalid 'websocket_url' value: "
-            "ws://meshtastic.local/api/v1/ws?token=secret"
+            "ws://meshtastic.local/api/v1/ws?<redacted>"
         )
+        printed = " ".join(str(call) for call in mock_print.call_args_list)
+        self.assertNotIn("token=secret", printed)
 
     def test_rejects_fragment(self):
         config = {
@@ -222,7 +260,7 @@ class TestCheckConfigWebsocketConnection(unittest.TestCase):
         result, mock_print = self._run_check_config(config)
         self.assertFalse(result)
         mock_print.assert_any_call(
-            "Error: Invalid 'websocket_url' value: wss://meshtastic.local#insecure"
+            "Error: Invalid 'websocket_url' value: wss://meshtastic.local#<redacted>"
         )
 
     def test_rejects_missing_ca_file(self):

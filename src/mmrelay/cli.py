@@ -89,6 +89,10 @@ from mmrelay.constants.network import (
 )
 from mmrelay.e2ee_utils import E2EEStatus
 from mmrelay.log_utils import get_logger
+from mmrelay.meshtastic.websocket_url import (
+    is_valid_websocket_url,
+    redact_websocket_url,
+)
 from mmrelay.paths import ensure_directories
 from mmrelay.tools import get_sample_config_path
 
@@ -1208,52 +1212,6 @@ def _is_valid_ble_address(address: str) -> bool:
     return False
 
 
-def _is_valid_websocket_url(url: str) -> bool:
-    """
-    Validate that the URL is a ws:// or wss:// WebSocket endpoint with a host.
-
-    Args:
-        url (str): WebSocket URL to validate
-
-    Returns:
-        bool: True if the URL format is valid, False otherwise
-    """
-    if not isinstance(url, str) or not url:
-        return False
-
-    # Control characters and whitespace make the URL unusable as a transport
-    # endpoint and can hide the real host from the reader
-    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
-        return False
-
-    try:
-        parts = urllib.parse.urlsplit(url)
-        port = parts.port  # Accessing .port raises ValueError on invalid syntax
-    except ValueError:
-        return False
-
-    if parts.scheme not in ("ws", "wss"):
-        return False
-
-    if not parts.hostname:
-        return False
-
-    # Embedded credentials would leak secrets into configuration files and logs
-    if parts.username is not None or parts.password is not None:
-        return False
-
-    # Query strings and fragments are not part of a WebSocket endpoint; the
-    # client library's PhoneAPI URL handling rejects them at connect time,
-    # where a rejection would surface as an endless connect retry loop
-    if parts.query or parts.fragment:
-        return False
-
-    if port == 0:
-        return False
-
-    return True
-
-
 def _is_valid_websocket_ca(ca_path: str) -> bool:
     """
     Validate that the CA path points to a readable file.
@@ -1268,6 +1226,62 @@ def _is_valid_websocket_ca(ca_path: str) -> bool:
         return False
 
     return os.path.isfile(ca_path) and os.access(ca_path, os.R_OK)
+
+
+def _validate_websocket_connection_settings(meshtastic_section: dict[str, Any]) -> bool:
+    """
+    Validate the websocket_url/websocket_ca pair for a 'websocket' connection.
+
+    Emits human-readable remediation diagnostics for rejected values. The
+    invalid websocket_url diagnostic echoes a redacted form of the value:
+    the raw value may carry credentials or tokens in its userinfo, query,
+    or fragment.
+
+    Args:
+        meshtastic_section (dict[str, Any]): The 'meshtastic' config section
+
+    Returns:
+        bool: True if the WebSocket settings are valid, False otherwise
+    """
+    if CONFIG_KEY_WEBSOCKET_URL not in meshtastic_section:
+        print("Error: Missing 'websocket_url' for 'websocket' connection type")
+        print("   Add websocket_url with your radio's WebSocket endpoint:")
+        print("     meshtastic:")
+        print("       connection_type: websocket")
+        print(
+            "       websocket_url: ws://meshtastic.local  # or wss:// with websocket_ca"
+        )
+        return False
+
+    websocket_url = meshtastic_section[CONFIG_KEY_WEBSOCKET_URL]
+    if not is_valid_websocket_url(websocket_url):
+        redacted_url = redact_websocket_url(str(websocket_url))
+        print(f"Error: Invalid 'websocket_url' value: {redacted_url}")
+        print("   websocket_url must be a ws:// or wss:// URL with a host:")
+        print("     websocket_url: ws://192.168.1.100  # Plain WebSocket")
+        print("     websocket_url: wss://meshtastic.local  # TLS WebSocket")
+        print("   Embedded credentials (user:pass@host) are not supported")
+        print("   Query strings and fragments are not supported")
+        return False
+
+    websocket_ca = meshtastic_section.get(CONFIG_KEY_WEBSOCKET_CA)
+    if websocket_ca is not None:
+        if not _is_valid_websocket_ca(websocket_ca):
+            print(f"Error: Invalid 'websocket_ca' value: {websocket_ca}")
+            print("   websocket_ca must be a readable PEM certificate file path:")
+            print("     websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
+            return False
+        if urllib.parse.urlsplit(websocket_url).scheme != "wss":
+            print(
+                "Error: 'websocket_ca' is only used with 'wss://' websocket_url values"
+            )
+            print("   Either use a wss:// URL or remove websocket_ca:")
+            print("       connection_type: websocket")
+            print("       websocket_url: wss://meshtastic.local")
+            print("       websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
+            return False
+
+    return True
 
 
 def check_config(args: argparse.Namespace | None = None) -> bool:
@@ -1667,58 +1681,8 @@ def check_config(args: argparse.Namespace | None = None) -> bool:
                         return False
 
                 if connection_type == CONNECTION_TYPE_WEBSOCKET:
-                    if CONFIG_KEY_WEBSOCKET_URL not in meshtastic_section:
-                        print(
-                            "Error: Missing 'websocket_url' for 'websocket' connection type"
-                        )
-                        print(
-                            "   Add websocket_url with your radio's WebSocket endpoint:"
-                        )
-                        print("     meshtastic:")
-                        print("       connection_type: websocket")
-                        print(
-                            "       websocket_url: ws://meshtastic.local  # or wss:// with websocket_ca"
-                        )
+                    if not _validate_websocket_connection_settings(meshtastic_section):
                         return False
-
-                    websocket_url = meshtastic_section[CONFIG_KEY_WEBSOCKET_URL]
-                    if not _is_valid_websocket_url(websocket_url):
-                        print(f"Error: Invalid 'websocket_url' value: {websocket_url}")
-                        print(
-                            "   websocket_url must be a ws:// or wss:// URL with a host:"
-                        )
-                        print(
-                            "     websocket_url: ws://192.168.1.100  # Plain WebSocket"
-                        )
-                        print(
-                            "     websocket_url: wss://meshtastic.local  # TLS WebSocket"
-                        )
-                        print(
-                            "   Embedded credentials (user:pass@host) are not supported"
-                        )
-                        print("   Query strings and fragments are not supported")
-                        return False
-
-                    websocket_ca = meshtastic_section.get(CONFIG_KEY_WEBSOCKET_CA)
-                    if websocket_ca is not None:
-                        if not _is_valid_websocket_ca(websocket_ca):
-                            print(
-                                f"Error: Invalid 'websocket_ca' value: {websocket_ca}"
-                            )
-                            print(
-                                "   websocket_ca must be a readable PEM certificate file path:"
-                            )
-                            print("     websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
-                            return False
-                        if urllib.parse.urlsplit(websocket_url).scheme != "wss":
-                            print(
-                                "Error: 'websocket_ca' is only used with 'wss://' websocket_url values"
-                            )
-                            print("   Either use a wss:// URL or remove websocket_ca:")
-                            print("       connection_type: websocket")
-                            print("       websocket_url: wss://meshtastic.local")
-                            print("       websocket_ca: /etc/mmrelay/meshtastic-ca.pem")
-                            return False
 
                 health_check = meshtastic_section.get(CONFIG_KEY_HEALTH_CHECK)
                 if health_check is not None:
