@@ -152,6 +152,39 @@ Behavior notes:
 - BLE connections use disconnect detection and skip periodic metadata probes.
 - Legacy `meshtastic.heartbeat_interval` is still supported for compatibility, but `health_check` is preferred.
 
+## Meshtastic WebSocket Connection
+
+Set `connection_type: websocket` to reach the radio's WebSocket PhoneAPI
+endpoint over the network instead of the TCP port:
+
+```yaml
+meshtastic:
+  connection_type: websocket
+  websocket_url: wss://meshtastic.local
+  #websocket_ca: /etc/mmrelay/meshtastic-ca.pem
+```
+
+Behavior notes:
+
+- `websocket_url` must be a `ws://` or `wss://` URL with a host. Embedded
+  credentials (`user:pass@host`) are rejected; the radio's WebSocket API has no
+  user/password layer for them to authenticate against. Query strings
+  (`?token=...`) and fragments (`#...`) are also rejected; the client resolves
+  the PhoneAPI path itself.
+- `websocket_ca` is optional and only applies to `wss://` URLs; it must point to
+  a readable PEM file. Supplying it replaces the system trust store for this
+  connection: while it is set, certificates issued by any other authority fail
+  verification. Pairing it with a `ws://` URL is a configuration error; the
+  relay refuses to connect rather than communicate over plaintext while a CA
+  is configured.
+- The WebSocket endpoint serves a single client at a time. When another client
+  takes the slot, the radio ends the session and mmrelay reconnects through its
+  normal lost-connection path.
+- The WebSocket transport requires a Meshtastic client library that provides
+  `meshtastic.websocket_interface`. When the installed client library lacks it,
+  connecting fails immediately with a reinstall hint instead of retrying as
+  though the radio were offline.
+
 ## Component Debug Logging
 
 This feature allows enabling debug logging for specific external libraries to help with troubleshooting connection and communication issues.
@@ -316,11 +349,13 @@ Use environment variables **only** when:
 | `MMRELAY_MATRIX_BOT_USER_ID`                 | `matrix.bot_user_id`                 | string  | Matrix bot user ID                                                                                                   |
 | `MMRELAY_MATRIX_PASSWORD`                    | `matrix.password`                    | string  | Matrix password (prefer `mmrelay auth login`)                                                                        |
 | `MMRELAY_MATRIX_ACCESS_TOKEN`                | `matrix.access_token`                | string  | Matrix access token (prefer `mmrelay auth login`)                                                                    |
-| `MMRELAY_MESHTASTIC_CONNECTION_TYPE`         | `meshtastic.connection_type`         | string  | Connection method (`tcp`, `serial`, `ble`)                                                                           |
+| `MMRELAY_MESHTASTIC_CONNECTION_TYPE`         | `meshtastic.connection_type`         | string  | Connection method (`tcp`, `serial`, `ble`, `websocket`)                                                              |
 | `MMRELAY_MESHTASTIC_HOST`                    | `meshtastic.host`                    | string  | TCP host address                                                                                                     |
 | `MMRELAY_MESHTASTIC_PORT`                    | `meshtastic.port`                    | integer | TCP port (default: 4403)                                                                                             |
 | `MMRELAY_MESHTASTIC_SERIAL_PORT`             | `meshtastic.serial_port`             | string  | Serial device path                                                                                                   |
 | `MMRELAY_MESHTASTIC_BLE_ADDRESS`             | `meshtastic.ble_address`             | string  | Bluetooth MAC address                                                                                                |
+| `MMRELAY_MESHTASTIC_WEBSOCKET_URL`           | `meshtastic.websocket_url`           | string  | Radio WebSocket endpoint (`ws://` or `wss://`)                                                                       |
+| `MMRELAY_MESHTASTIC_WEBSOCKET_CA`            | `meshtastic.websocket_ca`            | string  | PEM CA file for `wss://` endpoints (replaces the system trust store)                                                 |
 | `MMRELAY_MESHTASTIC_BROADCAST_ENABLED`       | `meshtastic.broadcast_enabled`       | boolean | Enable Matrix→Meshtastic                                                                                             |
 | `MMRELAY_MESHTASTIC_MESHNET_NAME`            | `meshtastic.meshnet_name`            | string  | Display name for mesh                                                                                                |
 | `MMRELAY_MESHTASTIC_MESSAGE_DELAY`           | `meshtastic.message_delay`           | float   | Delay between messages in seconds (minimum: 2.0)                                                                     |

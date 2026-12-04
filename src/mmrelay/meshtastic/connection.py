@@ -1,13 +1,16 @@
 import contextlib
 import functools
+import importlib
 import inspect
 import math
 import os
+import ssl
 import threading
+import urllib.parse
 from collections.abc import Callable
 from concurrent.futures import Future
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Any, Final, Literal, NoReturn
 
 import mmrelay.meshtastic_utils as facade
 from mmrelay.constants.config import (
@@ -28,15 +31,22 @@ from mmrelay.constants.network import (
     CONFIG_KEY_PORT,
     CONFIG_KEY_SERIAL_PORT,
     CONFIG_KEY_TIMEOUT,
+    CONFIG_KEY_WEBSOCKET_CA,
+    CONFIG_KEY_WEBSOCKET_URL,
     CONNECTION_TYPE_BLE,
     CONNECTION_TYPE_NETWORK,
     CONNECTION_TYPE_SERIAL,
     CONNECTION_TYPE_TCP,
+    CONNECTION_TYPE_WEBSOCKET,
     DEFAULT_MESHTASTIC_OPERATION_TIMEOUT,
     DEFAULT_MESHTASTIC_TIMEOUT,
     DEFAULT_TCP_PORT,
 )
 from mmrelay.meshtastic.cancellation import construct_interface
+from mmrelay.meshtastic.websocket_url import (
+    is_valid_websocket_url,
+    redact_websocket_url,
+)
 
 __all__ = [
     "_connect_meshtastic_impl",
@@ -46,15 +56,100 @@ __all__ = [
     "_rollback_connect_attempt_state",
     "_schedule_connect_time_calibration_probe",
     "ConnectionCompletedWithoutClientError",
+    "MissingTransportDependencyError",
     "connect_meshtastic",
     "serial_port_exists",
 ]
 
 CONNECT_PROBE_POST_STABILIZATION_DELAY_SECS: float = 2.0
 
+WEBSOCKET_MODULE_NAME: Final[str] = "meshtastic.websocket_interface"
+
+# Upper bound for the client library's WebSocket open handshake, matching its
+# built-in default; the connect path caps it at the configured operation
+# timeout so the handshake never outlives the caller's budget.
+WEBSOCKET_CONNECT_TIMEOUT_SECS: Final[float] = 10.0
+
+# Shown when the installed client library cannot provide the WebSocket
+# transport. The pinned client-library release includes the transport, so
+# reaching this hint means the installation is broken or partial: either
+# the module is absent or its session dependency failed to import.
+WEBSOCKET_DEPENDENCY_HINT: Final[str] = (
+    "Meshtastic WebSocket transport unavailable: the installed Meshtastic "
+    f"client library does not provide {WEBSOCKET_MODULE_NAME}. "
+    "Reinstall mmrelay so its pinned Meshtastic client library (mtjk) "
+    "installs intact; the pinned release includes the WebSocket transport, "
+    "so this error indicates a broken or partial installation."
+)
+
 
 class BLEDiscoveryTransientError(Exception):
     """Retryable BLE discovery/setup failure that should not consume timeout budget."""
+
+
+class MissingTransportDependencyError(Exception):
+    """The configured transport's client-library dependency is absent.
+
+    Retrying cannot make a missing dependency appear, so this error must
+    not enter the connection retry loop.
+    """
+
+
+def _load_websocket_interface_class() -> Any:
+    """
+    Resolve the WebSocket interface class from the installed client library.
+
+    The transport module may be absent from older client-library releases,
+    so the import happens at connection time. An ImportError there raises
+    MissingTransportDependencyError instead of an import failure that
+    callers could mistake for a retryable radio problem.
+
+    Returns:
+        The WebSocketInterface class exposed by the client library.
+    """
+    try:
+        module = importlib.import_module(WEBSOCKET_MODULE_NAME)
+    except ImportError as exc:
+        raise MissingTransportDependencyError(WEBSOCKET_DEPENDENCY_HINT) from exc
+    interface_class = getattr(module, "WebSocketInterface", None)
+    if interface_class is None:
+        raise MissingTransportDependencyError(WEBSOCKET_DEPENDENCY_HINT)
+    return interface_class
+
+
+def _construct_websocket_interface(
+    websocket_url: str,
+    tls_context: ssl.SSLContext | None,
+    timeout: int,
+) -> Any:
+    """
+    Construct the WebSocket interface, normalizing missing-dependency failures.
+
+    The client library signals an unusable transport with an ImportError,
+    either a plain ImportError or a class that also inherits from its
+    stream-interface error base; both are matched by type and become
+    MissingTransportDependencyError. Radio-side construction failures keep
+    their original type and stay retryable.
+
+    Parameters:
+        websocket_url (str): Radio WebSocket endpoint (ws:// or wss://).
+        tls_context (ssl.SSLContext | None): TLS context for wss:// endpoints.
+        timeout (int): Meshtastic operation timeout in seconds.
+
+    Returns:
+        A connected WebSocketInterface instance.
+    """
+    interface_class = _load_websocket_interface_class()
+    try:
+        return construct_interface(
+            interface_class,
+            url=websocket_url,
+            timeout=timeout,
+            connectTimeout=min(WEBSOCKET_CONNECT_TIMEOUT_SECS, timeout),
+            tlsContext=tls_context,
+        )
+    except ImportError as exc:
+        raise MissingTransportDependencyError(WEBSOCKET_DEPENDENCY_HINT) from exc
 
 
 class ConnectionCompletedWithoutClientError(ConnectionError):
@@ -1615,6 +1710,82 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                     portNumber=target_port,
                     timeout=configured_timeout_arg,
                 )
+            elif connection_type == CONNECTION_TYPE_WEBSOCKET:
+                # WebSocket connection to the radio's PhoneAPI endpoint
+                websocket_url = facade.config["meshtastic"].get(
+                    CONFIG_KEY_WEBSOCKET_URL
+                )
+                if not websocket_url:
+                    facade.logger.error(
+                        "No websocket_url specified in Meshtastic configuration for WebSocket connection."
+                    )
+                    return None
+
+                # `mmrelay check` validates the endpoint, but startup does not
+                # run the configuration check. A URL the client library
+                # rejects raises ValueError during construction, and the
+                # generic retry path would back off forever on a value no
+                # retry can repair. Reject the same shapes the CLI rejects,
+                # before any TLS or connection work.
+                websocket_url_text = str(websocket_url)
+                if not is_valid_websocket_url(websocket_url_text):
+                    facade.logger.error(
+                        "Invalid websocket_url %s for WebSocket connection. "
+                        "websocket_url must be a ws:// or wss:// URL with a "
+                        "host, without embedded credentials, query strings, "
+                        "fragments, whitespace, or an explicit port 0. Fix "
+                        "the configuration instead of retrying.",
+                        redact_websocket_url(websocket_url_text),
+                    )
+                    return None
+
+                websocket_ca = facade.config["meshtastic"].get(CONFIG_KEY_WEBSOCKET_CA)
+                tls_context: ssl.SSLContext | None = None
+                if websocket_ca:
+                    if urllib.parse.urlsplit(str(websocket_url)).scheme != "wss":
+                        # `mmrelay check` rejects this pairing, but startup does
+                        # not run the configuration check. Connecting over
+                        # plaintext ws:// while a CA is configured would drop
+                        # the TLS the operator believes is in place, and
+                        # retrying cannot repair the configuration.
+                        facade.logger.error(
+                            "'websocket_ca' is only used with 'wss://' websocket_url "
+                            "values, but websocket_url is %r. Use wss:// or remove "
+                            "websocket_ca from the configuration.",
+                            websocket_url,
+                        )
+                        return None
+                    ca_path = str(websocket_ca)
+                    # `mmrelay check` verifies the CA file, but startup does not
+                    # run the configuration check. A missing or unreadable file
+                    # would raise inside ssl.create_default_context() and enter
+                    # the retry loop; backoff cannot repair the filesystem.
+                    if not os.path.isfile(ca_path) or not os.access(ca_path, os.R_OK):
+                        facade.logger.error(
+                            "websocket_ca %r is not a readable file. websocket_ca "
+                            "must point to a readable PEM certificate file path.",
+                            websocket_ca,
+                        )
+                        return None
+                    # A caller-supplied CA replaces the system trust store
+                    try:
+                        tls_context = ssl.create_default_context(cafile=ca_path)
+                    except OSError as exc:
+                        # Covers paths that change state between the
+                        # readability check and the certificate load, and PEM
+                        # content the ssl module rejects.
+                        facade.logger.error(
+                            "Failed to load websocket_ca %r: %s", websocket_ca, exc
+                        )
+                        return None
+
+                facade.logger.info(f"Connecting to WebSocket endpoint {websocket_url}")
+
+                client = _construct_websocket_interface(
+                    str(websocket_url),
+                    tls_context=tls_context,
+                    timeout=configured_timeout_arg,
+                )
             else:
                 facade.logger.error(f"Unknown connection type: {connection_type}")
                 return None
@@ -1882,6 +2053,20 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 except Exception:
                     facade.logger.exception("Meshtastic ready callback failed")
 
+        except MissingTransportDependencyError as e:
+            # A missing dependency is unreachable by retrying: no amount of
+            # backoff installs a package, so stop connecting and surface the
+            # remediation instead of looping as though the radio were offline.
+            successful = False
+            client_assigned_for_this_connect = facade._rollback_connect_attempt_state(
+                client=client,
+                client_assigned_for_this_connect=client_assigned_for_this_connect,
+                startup_drain_armed_for_this_connect=startup_drain_armed_for_this_connect,
+                startup_drain_applied_for_this_connect=startup_drain_applied_for_this_connect,
+                reconnect_bootstrap_armed_for_this_connect=reconnect_bootstrap_armed_for_this_connect,
+            )
+            facade.logger.error("%s", e)
+            return None
         except ConnectionRefusedError:
             facade._rollback_connect_attempt_state(
                 client=client,

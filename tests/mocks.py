@@ -47,6 +47,25 @@ meshtastic_mock.serial_interface = meshtastic_serial_interface  # type: ignore[a
 meshtastic_tcp_interface = MagicMock()
 sys.modules["meshtastic.tcp_interface"] = meshtastic_tcp_interface
 meshtastic_mock.tcp_interface = meshtastic_tcp_interface  # type: ignore[attr-defined]
+
+
+class _StubStreamInterface:
+    """Stand-in for the client library's StreamInterface base class.
+
+    Carries a real exception class so tests can raise it through the mock
+    regime instead of a MagicMock attribute.
+    """
+
+    class StreamInterfaceError(Exception):
+        """Mirror of StreamInterface.StreamInterfaceError for tests."""
+
+        DEFAULT_MSG = "StreamInterface is now abstract"
+
+
+meshtastic_stream_interface = MagicMock()
+meshtastic_stream_interface.StreamInterface = _StubStreamInterface
+sys.modules["meshtastic.stream_interface"] = meshtastic_stream_interface
+meshtastic_mock.stream_interface = meshtastic_stream_interface  # type: ignore[attr-defined]
 meshtastic_mesh_interface = MagicMock()
 sys.modules["meshtastic.mesh_interface"] = meshtastic_mesh_interface
 meshtastic_mock.mesh_interface = meshtastic_mesh_interface  # type: ignore[attr-defined]
