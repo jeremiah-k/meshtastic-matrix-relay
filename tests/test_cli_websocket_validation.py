@@ -105,6 +105,8 @@ def test_websocket_ca_rejects_missing_or_unreadable_paths():
             "wss://***:***@meshtastic.local?<redacted>",
         ),
         ("wss://[", "<invalid websocket_url>"),
+        ("wss://meshtastic.local/\x1b[31m", "<invalid websocket_url>"),
+        ("wss://meshtastic.local/private path", "<invalid websocket_url>"),
         ("", "<invalid websocket_url>"),
         (4403, "<invalid websocket_url>"),
         (None, "<invalid websocket_url>"),

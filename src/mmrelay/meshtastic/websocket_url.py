@@ -18,6 +18,10 @@ _REDACTED_MARKER = "<redacted>"
 _REDACTED_URL = "<invalid websocket_url>"
 
 
+def _has_unsafe_url_characters(url: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url)
+
+
 def is_valid_websocket_url(url: str) -> bool:
     """
     Validate that the URL is a ws:// or wss:// WebSocket endpoint with a host.
@@ -33,7 +37,7 @@ def is_valid_websocket_url(url: str) -> bool:
 
     # Control characters and whitespace make the URL unusable as a transport
     # endpoint and can hide the real host from the reader
-    if any(ord(char) < 32 or ord(char) == 127 or char.isspace() for char in url):
+    if _has_unsafe_url_characters(url):
         return False
 
     try:
@@ -78,7 +82,7 @@ def redact_websocket_url(url: str) -> str:
     Returns:
         str: Redacted URL for display and logging
     """
-    if not isinstance(url, str) or not url:
+    if not isinstance(url, str) or not url or _has_unsafe_url_characters(url):
         return _REDACTED_URL
 
     try:
