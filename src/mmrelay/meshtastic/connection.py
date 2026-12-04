@@ -43,6 +43,10 @@ from mmrelay.constants.network import (
     DEFAULT_TCP_PORT,
 )
 from mmrelay.meshtastic.cancellation import construct_interface
+from mmrelay.meshtastic.websocket_url import (
+    is_valid_websocket_url,
+    redact_websocket_url,
+)
 
 __all__ = [
     "_connect_meshtastic_impl",
@@ -1712,6 +1716,24 @@ def _connect_meshtastic_impl(  # pyright: ignore[reportGeneralTypeIssues]
                 if not websocket_url:
                     facade.logger.error(
                         "No websocket_url specified in Meshtastic configuration for WebSocket connection."
+                    )
+                    return None
+
+                # `mmrelay check` validates the endpoint, but startup does not
+                # run the configuration check. A URL the client library
+                # rejects raises ValueError during construction, and the
+                # generic retry path would back off forever on a value no
+                # retry can repair. Reject the same shapes the CLI rejects,
+                # before any TLS or connection work.
+                websocket_url_text = str(websocket_url)
+                if not is_valid_websocket_url(websocket_url_text):
+                    facade.logger.error(
+                        "Invalid websocket_url %s for WebSocket connection. "
+                        "websocket_url must be a ws:// or wss:// URL with a "
+                        "host, without embedded credentials, query strings, "
+                        "fragments, whitespace, or an explicit port 0. Fix "
+                        "the configuration instead of retrying.",
+                        redact_websocket_url(websocket_url_text),
                     )
                     return None
 

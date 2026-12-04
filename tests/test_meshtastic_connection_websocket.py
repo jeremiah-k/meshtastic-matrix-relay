@@ -31,11 +31,6 @@ class TestWebsocketConnection:
     """WebSocket transport dispatch, dependency gaps, and reconnect."""
 
     # The dependency hint names the transport module the library must provide.
-@pytest.mark.usefixtures("reset_meshtastic_globals")
-class TestWebsocketConnection:
-    """WebSocket transport dispatch, dependency gaps, and reconnect."""
-
-    # The dependency hint names the transport module the library must provide.
     DEPENDENCY_HINT_FRAGMENT = "meshtastic.websocket_interface"
 
     @staticmethod
@@ -157,7 +152,72 @@ class TestWebsocketConnection:
         assert "'websocket_ca' is only used with 'wss://' websocket_url" in error_text
         mock_logger.warning.assert_not_called()
 
-    def test_missing_websocket_url_returns_none(self):
+    @pytest.mark.parametrize(
+        ("label", "websocket_url"),
+        [
+            ("scheme", "http://meshtastic.local"),
+            ("credentials", "wss://user:pass@meshtastic.local"),
+            ("query", "ws://meshtastic.local/api/v1/ws?token=secret"),
+            ("fragment", "wss://meshtastic.local#insecure"),
+            ("whitespace", "ws://meshtastic.local\t"),
+        ],
+    )
+    def test_invalid_url_shape_is_rejected_without_retry(
+        self, label: str, websocket_url: str
+    ):
+        # The client library raises ValueError for these during construction,
+        # and the generic retry path would back off forever because the
+        # default retry budget is infinite. The runtime must refuse them as
+        # configuration errors before any construction work, without
+        # echoing secret-bearing URL parts into the logs.
+        stub_class = MagicMock()
+        config = self._websocket_config(websocket_url=websocket_url, retries=0)
+        with (
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is None
+        stub_class.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
+        assert "Invalid websocket_url" in error_text
+        assert "user:pass" not in error_text
+        assert "token=secret" not in error_text
+
+    def test_malformed_url_with_ca_is_rejected_without_retry(self, tmp_path):
+        # urlsplit raises ValueError for unmatched brackets before the
+        # websocket_ca pairing guard can run; a ValueError reaching the
+        # generic retry path would retry forever under the default budget.
+        stub_class = MagicMock()
+        config = self._websocket_config(
+            websocket_url="wss://[",
+            websocket_ca=str(tmp_path / "meshtastic-ca.pem"),
+            retries=0,  # 0 means infinite retries
+        )
+        with (
+            patch(
+                "mmrelay.meshtastic.connection.ssl.create_default_context"
+            ) as mock_context,
+            patch.object(mu.time, "sleep") as mock_sleep,
+            patch.object(mu, "logger") as mock_logger,
+        ):
+            result = self._connect_with_module(
+                _make_websocket_module(stub_class), config
+            )
+        assert result is None
+        stub_class.assert_not_called()
+        mock_context.assert_not_called()
+        mock_sleep.assert_not_called()
+        error_calls = [str(call) for call in mock_logger.error.call_args_list]
+        assert any(
+            "Invalid websocket_url" in call and "<invalid websocket_url>" in call
+            for call in error_calls
+        )
+
+    def test_missing_websocket_url_returns_none_without_retry(self):
         from mmrelay.meshtastic.connection import _connect_meshtastic_impl
 
         mu.config = {"meshtastic": {"connection_type": "websocket", "retries": 1}}
@@ -165,8 +225,10 @@ class TestWebsocketConnection:
         mu.reconnecting = False
         mu.meshtastic_client = None
         mu.meshtastic_iface = None
-        result = _connect_meshtastic_impl()
+        with patch.object(mu.time, "sleep") as mock_sleep:
+            result = _connect_meshtastic_impl()
         assert result is None
+        mock_sleep.assert_not_called()
 
     def test_missing_ca_file_is_rejected_without_retry(self):
         # ssl.create_default_context(cafile=...) raises OSError for a missing
@@ -227,9 +289,10 @@ class TestWebsocketConnection:
         assert "not a readable file" in error_text
 
     def test_ca_load_failure_is_rejected_without_retry(self, tmp_path):
-        # Covers state that changes between the readability check and the
-        # certificate load, and PEM content the ssl module rejects: both
-        # surface as OSError from ssl.create_default_context().
+        # Drives the real ssl module: PEM content the ssl module rejects
+        # surfaces as ssl.SSLError, an OSError subclass, from
+        # ssl.create_default_context(). The guard must refuse the connection
+        # instead of letting the load failure enter the retry loop.
         ca_path = tmp_path / "meshtastic-ca.pem"
         ca_path.write_text("garbage that is not a certificate\n", encoding="utf-8")
         stub_class = MagicMock()
@@ -239,10 +302,6 @@ class TestWebsocketConnection:
             retries=0,  # 0 means infinite retries
         )
         with (
-            patch(
-                "mmrelay.meshtastic.connection.ssl.create_default_context",
-                side_effect=OSError("PEM lib error"),
-            ) as mock_context,
             patch.object(mu.time, "sleep") as mock_sleep,
             patch.object(mu, "logger") as mock_logger,
         ):
@@ -250,7 +309,6 @@ class TestWebsocketConnection:
                 _make_websocket_module(stub_class), config
             )
         assert result is None
-        mock_context.assert_called_once_with(cafile=str(ca_path))
         stub_class.assert_not_called()
         mock_sleep.assert_not_called()
         error_text = " ".join(str(call) for call in mock_logger.error.call_args_list)
