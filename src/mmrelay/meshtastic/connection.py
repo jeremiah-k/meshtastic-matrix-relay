@@ -71,13 +71,15 @@ WEBSOCKET_MODULE_NAME: Final[str] = "meshtastic.websocket_interface"
 WEBSOCKET_CONNECT_TIMEOUT_SECS: Final[float] = 10.0
 
 # Shown when the installed client library cannot provide the WebSocket
-# transport, whether the module is absent or its session dependency is
-# missing from a broken installation.
+# transport. The pinned client-library release includes the transport, so
+# reaching this hint means the installation is broken or partial: either
+# the module is absent or its session dependency failed to import.
 WEBSOCKET_DEPENDENCY_HINT: Final[str] = (
     "Meshtastic WebSocket transport unavailable: the installed Meshtastic "
     f"client library does not provide {WEBSOCKET_MODULE_NAME}. "
-    "Upgrade the Meshtastic client library (mtjk) to a release that "
-    "includes the WebSocket transport and reinstall mmrelay."
+    "Reinstall mmrelay so its pinned Meshtastic client library (mtjk) "
+    "installs intact; the pinned release includes the WebSocket transport, "
+    "so this error indicates a broken or partial installation."
 )
 
 

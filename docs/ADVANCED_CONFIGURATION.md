@@ -182,7 +182,7 @@ Behavior notes:
   normal lost-connection path.
 - The WebSocket transport requires a Meshtastic client library that provides
   `meshtastic.websocket_interface`. When the installed client library lacks it,
-  connecting fails immediately with an upgrade hint instead of retrying as
+  connecting fails immediately with a reinstall hint instead of retrying as
   though the radio were offline.
 
 ## Component Debug Logging
