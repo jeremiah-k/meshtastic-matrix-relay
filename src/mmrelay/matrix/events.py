@@ -572,6 +572,7 @@ async def on_room_message(
                 # deliberately be unprefixed.
                 facade.queue_message(
                     interface.sendText,
+                    radio_interface=interface,
                     text=facade.truncate_message(text),
                     channelIndex=channel,
                     description=f"Remote reaction from {meshnet_name}",
@@ -822,6 +823,7 @@ async def on_room_message(
 
             success = facade.queue_message(
                 meshtastic_interface.sendText,
+                radio_interface=meshtastic_interface,
                 text=full_message,
                 channelIndex=meshtastic_channel,
                 description=f"Message from {full_display_name}",
