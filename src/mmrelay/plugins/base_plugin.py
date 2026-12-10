@@ -656,6 +656,7 @@ class BasePlugin(ABC):
 
         return queue_message(
             meshtastic_client.sendText,
+            radio_interface=meshtastic_client,
             description=description,
             **send_kwargs,
         )

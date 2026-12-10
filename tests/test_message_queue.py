@@ -14,12 +14,15 @@ import asyncio
 import contextlib
 import time
 import unittest
-from concurrent.futures import Executor
+from concurrent.futures import Executor, ThreadPoolExecutor
+from types import SimpleNamespace
 from typing import Any, Callable
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+import mmrelay.meshtastic_utils as meshtastic_utils
+import mmrelay.message_queue as message_queue_module
 from mmrelay.constants.queue import MAX_QUEUE_SIZE
 from mmrelay.message_queue import (
     MessageQueue,
@@ -964,6 +967,365 @@ class TestDequeBasedRequeue(unittest.TestCase):
         self.assertEqual(queue._queue[0].description, "Urgent")
 
         queue.stop()
+
+
+@pytest.mark.usefixtures("reset_meshtastic_globals")
+class TestRetryBudgetsAndOutcomeStates(unittest.TestCase):
+    """
+    Failed sends cannot hold the queue indefinitely, and uncertain outcomes
+    are terminal states rather than silent retries.
+    """
+
+    def setUp(self) -> None:
+        """Mirror the description-test harness for a fresh queue and loop."""
+        self.loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(self.loop)
+        self.original_run_in_executor = self.loop.run_in_executor
+
+        def sync_run_in_executor(
+            executor: Executor | None, func: Callable[..., Any], *args: Any
+        ) -> asyncio.Future[Any]:
+            fut = self.loop.create_future()
+            try:
+                fut.set_result(func(*args))
+            except Exception as exc:
+                fut.set_exception(exc)
+            return fut
+
+        self.loop.run_in_executor = sync_run_in_executor
+
+        self.client_a = SimpleNamespace()
+        meshtastic_utils.meshtastic_client = self.client_a
+
+        self.queue = MessageQueue()
+        self.queue._running = True
+        self.queue._message_delay = 0.1
+        self.queue._executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="MessageQueueBudgetTest"
+        )
+
+    def tearDown(self) -> None:
+        """Restore globals and loop state after each budget test."""
+        self.queue._running = False
+        if self.queue._executor is not None:
+            self.queue._executor.shutdown(wait=False, cancel_futures=True)
+            self.queue._executor = None
+            self.queue._running = False
+        self.loop.run_in_executor = self.original_run_in_executor
+        if not self.loop.is_closed():
+            self.loop.close()
+        with contextlib.suppress(Exception):
+            asyncio.set_event_loop(None)
+
+    async def _drain(self, max_ticks: int = 30, on_tick: Any = None) -> None:
+        """
+        Run the processor until idle.
+
+        Parameters:
+            max_ticks (int): Maximum number of in-loop sleeps before stopping.
+            on_tick: Optional callback invoked with the tick number before the
+                stop check, letting tests mutate state between loop passes.
+        """
+        ticks = {"count": 0}
+        queue = self.queue
+
+        async def _fake_sleep(_seconds: float) -> None:
+            ticks["count"] += 1
+            queue._last_send_mono = 0.0
+            queue._last_attempt_mono = 0.0
+            if on_tick is not None:
+                on_tick(ticks["count"])
+            if ticks["count"] >= max_ticks:
+                queue._running = False
+
+        with (
+            patch.object(queue, "ensure_processor_started"),
+            patch("mmrelay.message_queue.asyncio.sleep", side_effect=_fake_sleep),
+        ):
+            await queue._process_queue()
+        queue._running = True
+
+    def test_connection_failures_are_bounded_then_drop_unblocks_queue(self) -> None:
+        """
+        A send that fails with a connection error on every attempt is dropped
+        after the retry budget instead of requeueing forever, and messages
+        behind it still transmit.
+        """
+        attempts = {"count": 0}
+
+        def always_fails(**_kwargs: Any) -> dict[str, Any]:
+            attempts["count"] += 1
+            raise ConnectionError("radio reset by teardown")
+
+        completed: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            completed.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(always_fails, text="poison", description="poisoned send")
+        )
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="after poison", description="follower send"
+            )
+        )
+
+        with patch.object(message_queue_module, "MAX_SEND_ATTEMPTS", 3):
+            self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(attempts["count"], 3)
+        self.assertEqual(completed, ["after poison"])
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertGreaterEqual(self.queue._dropped_messages, 1)
+
+    def test_readiness_waits_do_not_consume_the_retry_budget(self) -> None:
+        """
+        Polls that find the connection not ready never count as failed send
+        attempts; only executed-and-failed sends consume the budget.
+        """
+        attempts = {"count": 0}
+
+        def always_fails(**_kwargs: Any) -> dict[str, Any]:
+            attempts["count"] += 1
+            raise TimeoutError("radio write timed out")
+
+        gate_results = [True, False, False, False, True, True, True, True]
+
+        def _gate() -> bool:
+            if gate_results:
+                return gate_results.pop(0)
+            return True
+
+        self.queue._should_send_message = _gate
+        self.assertTrue(
+            self.queue.enqueue(
+                always_fails, text="budget probe", description="budget probe"
+            )
+        )
+
+        with patch.object(message_queue_module, "MAX_SEND_ATTEMPTS", 2):
+            self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertGreaterEqual(self.queue._dropped_messages, 1)
+
+    def test_held_message_expires_before_radio_returns(self):
+        sent = []
+        ready = False
+        now = 100.0
+        self.queue._should_send_message = lambda: ready
+        with patch.object(
+            message_queue_module.time, "monotonic", side_effect=lambda: now
+        ):
+            self.queue.enqueue(lambda: sent.append("stale"))
+
+            def reconnect(tick):
+                nonlocal now, ready
+                if tick == 1:
+                    now += message_queue_module.MAX_PENDING_AGE_SEC + 1
+                    self.queue.enqueue(lambda: sent.append("fresh"))
+                    ready = True
+
+            self.loop.run_until_complete(self._drain(on_tick=reconnect))
+        self.assertEqual(sent, ["fresh"])
+        self.assertEqual(self.queue._dropped_messages, 1)
+
+    def test_held_preparation_expires_and_unblocks_follower(self):
+        sent = []
+        now = 100.0
+        prepare = self.queue._prepare_send
+        with patch.object(
+            message_queue_module.time, "monotonic", side_effect=lambda: now
+        ):
+            self.queue.enqueue(lambda: sent.append("stale"), description="held")
+
+            def hold(message):
+                if message.description == "held":
+                    return message_queue_module.SendPreparation.HOLD
+                return prepare(message)
+
+            def expire(tick):
+                nonlocal now
+                if tick == 1:
+                    now += message_queue_module.MAX_PENDING_AGE_SEC + 1
+                    self.queue.enqueue(lambda: sent.append("fresh"))
+
+            with patch.object(self.queue, "_prepare_send", side_effect=hold):
+                self.loop.run_until_complete(self._drain(on_tick=expire))
+        self.assertEqual(sent, ["fresh"])
+        self.assertEqual(self.queue._dropped_messages, 1)
+
+    def test_pending_age_starts_when_capacity_is_granted(self):
+        now = 100.0
+        self.queue.enqueue(lambda: None)
+
+        def release_capacity(_seconds):
+            nonlocal now
+            now += message_queue_module.MAX_PENDING_AGE_SEC + 1
+            self.queue._queue.popleft()
+
+        with (
+            patch.object(message_queue_module, "MAX_QUEUE_SIZE", 1),
+            patch.object(
+                message_queue_module.time, "monotonic", side_effect=lambda: now
+            ),
+            patch.object(
+                message_queue_module.time, "sleep", side_effect=release_capacity
+            ),
+        ):
+            self.assertTrue(self.queue.enqueue(lambda: None, wait=True))
+            self.assertEqual(self.queue._queue[0].queued_at_mono, now)
+            self.assertFalse(self.queue._pending_age_expired(self.queue._queue[0]))
+
+    def test_pending_age_is_checked_after_rate_limit_wait(self):
+        sent = []
+        now = 100.0
+        self.queue._last_send_mono = now
+        self.queue._message_delay = 5.0
+        with patch.object(
+            message_queue_module.time, "monotonic", side_effect=lambda: now
+        ):
+            self.queue.enqueue(lambda: sent.append("stale"))
+            self.queue._queue[0].queued_at_mono = (
+                now - message_queue_module.MAX_PENDING_AGE_SEC + 1
+            )
+
+            def advance(tick):
+                nonlocal now
+                if tick == 1:
+                    now += 5.0
+                    self.queue.enqueue(lambda: sent.append("fresh"))
+
+            self.loop.run_until_complete(self._drain(on_tick=advance))
+        self.assertEqual(sent, ["fresh"])
+        self.assertEqual(self.queue._dropped_messages, 1)
+
+    def test_stale_pending_message_is_dropped_at_dequeue(self) -> None:
+        """
+        A message pending beyond the age budget is dropped without a send
+        attempt, and younger messages behind it still transmit.
+        """
+        sent: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            sent.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(succeeds, text="stale body", description="stale send")
+        )
+        self.queue._queue[0].queued_at_mono = time.monotonic() - 10**9
+
+        self.assertTrue(
+            self.queue.enqueue(succeeds, text="fresh body", description="fresh send")
+        )
+
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(sent, ["fresh body"])
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertGreaterEqual(self.queue._dropped_messages, 1)
+
+    def test_none_result_is_terminal_and_skips_mapping(self) -> None:
+        """
+        A send that returns None is an uncertain outcome: it is logged, never
+        requeued, and its message mapping is not stored.
+        """
+        send_calls = {"count": 0}
+
+        def returns_none(**_kwargs: Any) -> None:
+            send_calls["count"] += 1
+            return None
+
+        mapping_info = {
+            "matrix_event_id": "$evt-one:matrix.example.org",
+            "room_id": "!room:matrix.example.org",
+            "text": "uncertain body",
+        }
+
+        self.assertTrue(
+            self.queue.enqueue(
+                returns_none,
+                text="uncertain body",
+                description="uncertain send",
+                mapping_info=mapping_info,
+            )
+        )
+
+        with (
+            patch("mmrelay.db_utils.async_store_message_map") as mock_store,
+            patch("mmrelay.db_utils.async_prune_message_map") as mock_prune,
+            self.assertLogs("MessageQueue", level="WARNING") as captured,
+        ):
+            self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(send_calls["count"], 1)
+        mock_store.assert_not_called()
+        mock_prune.assert_not_called()
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertTrue(any("returned None" in line for line in captured.output))
+
+    def test_cancelled_in_flight_send_is_dropped_not_requeued(self) -> None:
+        """
+        Cancelling the processor while a send is in flight never requeues the
+        message: the executor may still have transmitted it.
+        """
+
+        async def run_test() -> None:
+            pending_future = self.loop.create_future()
+            submitted = asyncio.Event()
+
+            def pending_run_in_executor(
+                executor: Executor | None, func: Callable[..., Any], *args: Any
+            ) -> asyncio.Future[Any]:
+                submitted.set()
+                return pending_future
+
+            self.loop.run_in_executor = pending_run_in_executor
+
+            self.assertTrue(
+                self.queue.enqueue(
+                    lambda **_kw: {"id": 1},
+                    description="in-flight during cancel",
+                )
+            )
+            task = self.queue._processor_task
+            self.assertIsNotNone(task)
+            try:
+                await asyncio.wait_for(submitted.wait(), 2)
+            finally:
+                with self.assertLogs("MessageQueue", level="WARNING") as captured:
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await asyncio.wait_for(task, 2)
+
+            self.assertEqual(self.queue.get_queue_size(), 0)
+            self.assertTrue(
+                any("in flight was dropped" in line for line in captured.output)
+            )
+
+        self.loop.run_until_complete(run_test())
+
+    def test_non_connection_admission_failure_drops_and_unblocks(self):
+        sent = []
+        self.queue.enqueue(lambda: sent.append("first"))
+        self.queue.enqueue(lambda: sent.append("second"))
+        admit = self.queue._admit_send
+        calls = 0
+
+        def fail_once(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("executor unavailable")
+            return admit(*args)
+
+        with patch.object(self.queue, "_admit_send", side_effect=fail_once):
+            self.loop.run_until_complete(self._drain())
+        self.assertEqual(sent, ["second"])
+        self.assertEqual(self.queue._dropped_messages, 1)
 
 
 if __name__ == "__main__":

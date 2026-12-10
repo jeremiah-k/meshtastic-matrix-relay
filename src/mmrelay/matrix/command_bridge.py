@@ -587,6 +587,7 @@ async def _handle_detection_sensor_packet(
 
     success = facade.queue_message(
         meshtastic_interface.sendData,
+        radio_interface=meshtastic_interface,
         data=text.encode(facade.DEFAULT_TEXT_ENCODING, facade.ENCODING_ERROR_IGNORE),
         channelIndex=meshtastic_channel,
         portNum=meshtastic.protobuf.portnums_pb2.PortNum.DETECTION_SENSOR_APP,

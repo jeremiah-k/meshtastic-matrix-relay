@@ -302,6 +302,7 @@ async def send_reply_to_meshtastic(
         else:
             success = facade.queue_message(
                 meshtastic_interface.sendText,
+                radio_interface=meshtastic_interface,
                 text=reply_message,
                 channelIndex=meshtastic_channel,
                 description=f"Reply from {full_display_name} (fallback to regular message)",
