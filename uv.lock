@@ -1313,7 +1313,7 @@ wheels = [
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.2"
+version = "1.4.7"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1325,9 +1325,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/3d/f8/18f94a0e68cc0a3007f3a019df0c525ffeee0cb18cd66f619584238eb99d/mindroom_nio-1.4.2.tar.gz", hash = "sha256:cd180ba2484ca5922bba18b2608a0b2fa51f612da42a7b0253ee3ce09454dda7", size = 221861, upload-time = "2026-11-19T03:12:16.058Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0a/a4/c87cdfc8cef83d876d01167b1c9db530e7b7fd96c50cc9598d3cfa6ffb2c/mindroom_nio-1.4.7.tar.gz", hash = "sha256:58894fc4498646897cbcf28a2723b7d9e6ce276f05747b7a0eb5e9c3d25711db", size = 223841, upload-time = "2026-12-06T16:12:00.426Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/bc/01/be2211558626e40ac2e8f5564d052cd533788da43ed2c927924d9c81d1bd/mindroom_nio-1.4.2-py3-none-any.whl", hash = "sha256:bf5262b3c2a2bb256ed5212581efe5418711c9884b5409ef213e0bd8cdab6c13", size = 258080, upload-time = "2026-11-19T03:12:14.714Z" },
+    { url = "https://files.pythonhosted.org/packages/85/71/9e13bf5b384512eb0386b9f0dd6178c39d4bee38c5353e5560566c2bc183/mindroom_nio-1.4.7-py3-none-any.whl", hash = "sha256:000d92889296457f0f7e134c79486811fa6b48b32814f432ca8b1f5a97c3b6a8", size = 260172, upload-time = "2026-12-06T16:11:58.929Z" },
 ]
 
 [package.optional-dependencies]
@@ -1390,8 +1390,8 @@ requires-dist = [
     { name = "matplotlib", specifier = "==3.11.2" },
     { name = "medre", specifier = "==0.2.1" },
     { name = "medre-adapter-matrix", specifier = "==0.2.0" },
-    { name = "mindroom-nio", specifier = "==1.4.2" },
-    { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.2" },
+    { name = "mindroom-nio", specifier = "==1.4.7" },
+    { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.7" },
     { name = "mtjk", specifier = "==2.7.11.post15" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
     { name = "nh3", specifier = "==0.3.8" },
