@@ -129,6 +129,7 @@ async def test_send_image():
     """
     mock_client = MagicMock()
     mock_client.room_send = AsyncMock()
+    mock_client.rooms = {"!room:matrix.org": SimpleNamespace(encrypted=False)}
     mock_image = MagicMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
@@ -143,7 +144,10 @@ async def test_send_image():
 
             # Verify upload_image was called with correct parameters
             mock_upload.assert_awaited_once_with(
-                client=mock_client, image=mock_image, filename="test.png"
+                client=mock_client,
+                image=mock_image,
+                filename="test.png",
+                encrypt=False,
             )
 
             # Verify send_room_image was called with correct parameters
@@ -153,6 +157,7 @@ async def test_send_image():
                 upload_response=mock_upload_response,
                 filename="test.png",
                 reply_to_event_id=None,
+                encryption_info=None,
             )
 
 
@@ -172,7 +177,9 @@ async def test_upload_image_sets_content_type_and_uses_filename():
             _format = kwargs.get("format", _format)
             buffer.write(b"jpgbytes")
 
-    async def fake_upload(_file_obj, content_type=None, filename=None, filesize=None):
+    async def fake_upload(
+        _file_obj, content_type=None, filename=None, filesize=None, encrypt=False
+    ):
         """
         Simulate a file upload for tests and record the provided metadata.
 
@@ -184,6 +191,7 @@ async def test_upload_image_sets_content_type_and_uses_filename():
             content_type (str|None): MIME type to assign to the upload result.
             filename (str|None): Filename to assign to the upload result.
             filesize (int|None): File size in bytes to assign to the upload result.
+            encrypt (bool): Whether the upload bytes were requested encrypted.
 
         Returns:
             tuple: `(upload_response, None)` where `upload_response` has `content_type`, `filename`,
@@ -192,6 +200,7 @@ async def test_upload_image_sets_content_type_and_uses_filename():
         uploaded["content_type"] = content_type
         uploaded["filename"] = filename
         uploaded["filesize"] = filesize
+        uploaded["encrypt"] = encrypt
         mock_upload_response.content_type = content_type
         mock_upload_response.filename = filename
         mock_upload_response.filesize = filesize
@@ -243,7 +252,9 @@ async def test_upload_image_fallbacks_to_png_on_save_error():
 
     uploaded = {}
 
-    async def fake_upload(_file_obj, content_type=None, filename=None, filesize=None):
+    async def fake_upload(
+        _file_obj, content_type=None, filename=None, filesize=None, encrypt=False
+    ):
         """
         Test helper that simulates uploading a file and records upload metadata.
 
@@ -252,6 +263,7 @@ async def test_upload_image_fallbacks_to_png_on_save_error():
             content_type (str | None): MIME type recorded to the shared `uploaded` mapping.
             filename (str | None): Filename recorded to the shared `uploaded` mapping.
             filesize (int | None): File size recorded to the shared `uploaded` mapping.
+            encrypt (bool): Whether the upload bytes were requested encrypted.
 
         Returns:
             tuple: A pair (upload_result, content_uri) where `upload_result` is an empty
@@ -260,6 +272,7 @@ async def test_upload_image_fallbacks_to_png_on_save_error():
         uploaded["content_type"] = content_type
         uploaded["filename"] = filename
         uploaded["filesize"] = filesize
+        uploaded["encrypt"] = encrypt
         return SimpleNamespace(), None
 
     mock_client = MagicMock()
@@ -308,7 +321,9 @@ async def test_upload_image_fallbacks_to_png_on_oserror():
 
     uploaded = {}
 
-    async def fake_upload(_file_obj, content_type=None, filename=None, filesize=None):
+    async def fake_upload(
+        _file_obj, content_type=None, filename=None, filesize=None, encrypt=False
+    ):
         """
         Test helper that simulates uploading a file and records upload metadata.
 
@@ -317,6 +332,7 @@ async def test_upload_image_fallbacks_to_png_on_oserror():
             content_type (str | None): MIME type recorded to the shared `uploaded` mapping.
             filename (str | None): Filename recorded to the shared `uploaded` mapping.
             filesize (int | None): File size recorded to the shared `uploaded` mapping.
+            encrypt (bool): Whether the upload bytes were requested encrypted.
 
         Returns:
             tuple: A pair (upload_result, content_uri) where `upload_result` is an empty
@@ -325,6 +341,7 @@ async def test_upload_image_fallbacks_to_png_on_oserror():
         uploaded["content_type"] = content_type
         uploaded["filename"] = filename
         uploaded["filesize"] = filesize
+        uploaded["encrypt"] = encrypt
         return SimpleNamespace(), None
 
     mock_client = MagicMock()
@@ -356,7 +373,9 @@ async def test_upload_image_defaults_to_png_when_mimetype_unknown():
 
     uploaded = {}
 
-    async def fake_upload(_file_obj, content_type=None, filename=None, filesize=None):
+    async def fake_upload(
+        _file_obj, content_type=None, filename=None, filesize=None, encrypt=False
+    ):
         """
         Test helper that simulates uploading a file and records upload metadata.
 
@@ -365,6 +384,7 @@ async def test_upload_image_defaults_to_png_when_mimetype_unknown():
             content_type (str | None): MIME type recorded to the shared `uploaded` mapping.
             filename (str | None): Filename recorded to the shared `uploaded` mapping.
             filesize (int | None): File size recorded to the shared `uploaded` mapping.
+            encrypt (bool): Whether the upload bytes were requested encrypted.
 
         Returns:
             tuple: A pair (upload_result, content_uri) where `upload_result` is an empty
@@ -373,6 +393,7 @@ async def test_upload_image_defaults_to_png_when_mimetype_unknown():
         uploaded["content_type"] = content_type
         uploaded["filename"] = filename
         uploaded["filesize"] = filesize
+        uploaded["encrypt"] = encrypt
         return SimpleNamespace(), None
 
     mock_client = MagicMock()
@@ -420,3 +441,205 @@ async def test_upload_image_returns_upload_error_on_network_exception():
     assert result.message == "boom"  # type: ignore[attr-defined]
     assert result.status_code is None  # type: ignore[attr-defined]
     mock_client.upload.assert_awaited_once()
+
+
+class FakePngImage:
+    """Minimal stand-in for a Pillow image that encodes as PNG bytes."""
+
+    def save(self, buffer, _format=None, **kwargs):
+        """
+        Write a placeholder PNG byte sequence into the provided writable binary buffer.
+        """
+        _format = kwargs.get("format", _format)
+        assert _format == "PNG"
+        buffer.write(b"pngbytes")
+
+
+_ENCRYPTION_INFO = {
+    "v": "v2",
+    "key": {"k": "example-key-material", "ext": True, "kty": "oct"},
+    "iv": "example-iv",
+    "hashes": {"sha256": "example-hash"},
+}
+
+
+def _encrypted_room_client(upload_result, encryption=None):
+    """
+    Build a fake Matrix client whose target room reports itself as encrypted.
+    """
+    client = MagicMock()
+    client.rooms = {"!room:example.org": SimpleNamespace(encrypted=True)}
+    client.upload = AsyncMock(return_value=(upload_result, encryption))
+    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent"))
+    return client
+
+
+def _plain_room_client(upload_result, encryption=None, *, encrypted=False):
+    """
+    Build a fake Matrix client whose target room reports itself as unencrypted.
+    """
+    client = _encrypted_room_client(upload_result, encryption)
+    client.rooms = {"!room:example.org": SimpleNamespace(encrypted=encrypted)}
+    return client
+
+
+async def test_send_image_encrypted_room_sends_file_content_without_plain_url():
+    """
+    In an encrypted room, send_image uploads with encryption and sends an m.image
+    carrying the encryption metadata in a `file` object, with no top-level `url`.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+
+    await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.upload.assert_awaited_once()
+    upload_kwargs = client.upload.await_args.kwargs
+    assert upload_kwargs["encrypt"] is True
+    assert upload_kwargs["filename"] == "location.png"
+
+    client.room_send.assert_awaited_once()
+    content = client.room_send.await_args.kwargs["content"]
+    assert content["msgtype"] == "m.image"
+    assert content["body"] == "location.png"
+    assert content["file"]["url"] == "mxc://example.org/encrypted"
+    for key, value in _ENCRYPTION_INFO.items():
+        assert content["file"][key] == value
+    assert "url" not in content
+    assert content["info"]["mimetype"] == "image/png"
+
+
+async def test_send_image_encrypted_room_reply_still_relates_to_event():
+    """
+    Encrypted attachments keep the in-reply-to relation alongside the `file` object.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+
+    await send_image(
+        client,
+        "!room:example.org",
+        FakePngImage(),
+        "location.png",
+        reply_to_event_id="$triggering",
+    )
+
+    content = client.room_send.await_args.kwargs["content"]
+    assert content["file"]["url"] == "mxc://example.org/encrypted"
+    assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$triggering"}}
+
+
+async def test_send_image_encrypted_room_upload_error_never_sends_plain_url():
+    """
+    A failed upload in an encrypted room raises instead of sending any event.
+    """
+    upload_error = SimpleNamespace(message="upload rejected", status_code=500)
+    client = _encrypted_room_client(upload_error, None)
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
+
+
+async def test_send_image_encrypted_room_missing_encryption_info_fails_closed():
+    """
+    A ciphertext-less upload result in an encrypted room must not fall back to a
+    plaintext `url` event.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/plaintext")
+    client = _encrypted_room_client(upload_response, None)
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
+    assert client.upload.await_args.kwargs["encrypt"] is True
+
+
+async def test_send_image_unencrypted_room_keeps_plaintext_url():
+    """
+    A confirmed-unencrypted room keeps the plaintext upload and `url` event shape.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/plain")
+    client = _plain_room_client(upload_response)
+
+    await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.upload.assert_awaited_once()
+    assert client.upload.await_args.kwargs["encrypt"] is False
+
+    content = client.room_send.await_args.kwargs["content"]
+    assert content["url"] == "mxc://example.org/plain"
+    assert "file" not in content
+
+
+async def test_send_image_unknown_encryption_state_fails_before_upload():
+    """
+    An unusable room encryption state refuses the send before any bytes leave.
+    """
+    for rooms in ({}, {"!room:example.org": SimpleNamespace(encrypted="maybe")}):
+        client = _encrypted_room_client(SimpleNamespace(content_uri="mxc://x"))
+        client.rooms = rooms
+
+        with pytest.raises(ImageUploadError):
+            await send_image(
+                client, "!room:example.org", FakePngImage(), "location.png"
+            )
+
+        client.upload.assert_not_awaited()
+        client.room_send.assert_not_awaited()
+
+
+async def test_send_room_image_encrypted_content_from_response_attribute():
+    """
+    send_room_image sends `file` content when the upload response carries
+    encryption metadata, with no top-level `url`.
+    """
+    client = MagicMock()
+    client.room_send = AsyncMock(return_value=SimpleNamespace())
+    upload_response = SimpleNamespace(
+        content_uri="mxc://example.org/encrypted",
+        encryption_info=dict(_ENCRYPTION_INFO),
+    )
+
+    await send_room_image(client, "!room:example.org", upload_response, "location.png")
+
+    content = client.room_send.await_args.kwargs["content"]
+    assert content["file"]["url"] == "mxc://example.org/encrypted"
+    assert content["file"]["key"] == _ENCRYPTION_INFO["key"]
+    assert "url" not in content
+    assert content["info"]["mimetype"] == "image/png"
+
+
+async def test_upload_image_encrypt_true_attaches_encryption_info():
+    """
+    upload_image with encrypt=True forwards the flag and attaches the returned
+    encryption metadata to the response.
+    """
+    client = MagicMock()
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client.upload = AsyncMock(return_value=(upload_response, dict(_ENCRYPTION_INFO)))
+
+    result = await upload_image(client, FakePngImage(), "photo.png", encrypt=True)
+
+    client.upload.assert_awaited_once()
+    assert client.upload.await_args.kwargs["encrypt"] is True
+    assert result.content_uri == "mxc://example.org/encrypted"
+    assert result.encryption_info == _ENCRYPTION_INFO
+
+
+async def test_upload_image_default_keeps_plaintext_contract():
+    """
+    upload_image without encrypt uploads plaintext bytes and attaches no
+    encryption metadata.
+    """
+    client = MagicMock()
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/plain")
+    client.upload = AsyncMock(return_value=(upload_response, None))
+
+    result = await upload_image(client, FakePngImage(), "photo.png")
+
+    assert client.upload.await_args.kwargs["encrypt"] is False
+    assert result == upload_response
+    assert getattr(result, "encryption_info", None) is None

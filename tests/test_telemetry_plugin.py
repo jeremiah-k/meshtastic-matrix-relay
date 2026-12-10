@@ -15,6 +15,7 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Add src to path for imports
@@ -543,6 +544,9 @@ class TestTelemetryPlugin(unittest.TestCase):
 
             # Mock Matrix operations
             mock_matrix_client = AsyncMock()
+            mock_matrix_client.rooms = {
+                "!test:matrix.org": SimpleNamespace(encrypted=False)
+            }
             mock_connect.return_value = mock_matrix_client
             mock_upload.return_value = {"content_uri": "mxc://example.com/image"}
 
@@ -590,6 +594,86 @@ class TestTelemetryPlugin(unittest.TestCase):
     @patch("mmrelay.matrix_utils.send_room_image")
     @patch("mmrelay.plugins.telemetry_plugin.plt.xticks")
     @patch("mmrelay.plugins.telemetry_plugin.plt.subplots")
+    def test_handle_room_message_encrypted_room_uploads_encrypted_graph(
+        self, mock_subplots, _mock_xticks, mock_send_image, mock_upload, mock_connect
+    ):
+        """
+        Test that the telemetry graph is uploaded as an encrypted attachment in an encrypted room.
+
+        Mocks plotting, image handling, and Matrix client operations for a room that reports encryption, and verifies the upload is requested with encryption, the send carries the decryption metadata, and the success reaction fires.
+        """
+        self.plugin.matches = MagicMock(return_value=True)
+
+        # Mock matplotlib
+        mock_fig = MagicMock()
+        mock_ax = MagicMock()
+        mock_subplots.return_value = (mock_fig, mock_ax)
+
+        # Mock canvas and image operations
+        mock_canvas = MagicMock()
+        mock_fig.canvas = mock_canvas
+
+        # Mock PIL Image operations
+        with patch("mmrelay.plugins.telemetry_plugin.Image") as mock_image_class:
+            mock_image = MagicMock()
+            mock_image.size = (800, 600)
+            mock_image.tobytes.return_value = b"fake_image_data"
+            mock_image_class.open.return_value = mock_image
+            mock_image_class.frombytes.return_value = mock_image
+
+            # Mock Matrix operations
+            mock_matrix_client = AsyncMock()
+            mock_matrix_client.rooms = {
+                "!test:matrix.org": SimpleNamespace(encrypted=True)
+            }
+            mock_connect.return_value = mock_matrix_client
+
+            encryption_info = {
+                "v": "v2",
+                "key": {"k": "example-key", "ext": True, "kty": "oct"},
+                "iv": "example-iv",
+                "hashes": {"sha256": "example-hash"},
+            }
+            mock_upload.return_value = SimpleNamespace(
+                content_uri="mxc://example.com/encrypted",
+                encryption_info=dict(encryption_info),
+            )
+
+            room = MagicMock()
+            room.room_id = "!test:matrix.org"
+            event = MagicMock()
+            full_message = "!batteryLevel"
+            event.body = full_message
+            event.source = {"content": {"formatted_body": ""}}
+
+            async def run_test() -> None:
+                result = await self.plugin.handle_room_message(
+                    room, event, full_message
+                )
+
+                self.assertTrue(result)
+
+                # Upload must be requested encrypted and carry decryption metadata
+                mock_upload.assert_awaited_once()
+                self.assertIs(mock_upload.await_args.kwargs["encrypt"], True)
+                mock_send_image.assert_awaited_once()
+                self.assertEqual(
+                    mock_send_image.await_args.kwargs["encryption_info"],
+                    encryption_info,
+                )
+
+                # Should send success reaction
+                self.plugin.send_matrix_reaction.assert_called_once_with(
+                    "!test:matrix.org", event.event_id, "✅"
+                )
+
+            asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    @patch("mmrelay.matrix_utils.upload_image")
+    @patch("mmrelay.matrix_utils.send_room_image")
+    @patch("mmrelay.plugins.telemetry_plugin.plt.xticks")
+    @patch("mmrelay.plugins.telemetry_plugin.plt.subplots")
     def test_handle_room_message_with_specific_node(
         self, mock_subplots, _mock_xticks, _mock_send_image, _mock_upload, _mock_connect
     ):
@@ -621,6 +705,10 @@ class TestTelemetryPlugin(unittest.TestCase):
             mock_image.tobytes.return_value = b"fake_image_data"
             mock_image_class.open.return_value = mock_image
             mock_image_class.frombytes.return_value = mock_image
+
+            _mock_connect.return_value.rooms = {
+                "!test:matrix.org": SimpleNamespace(encrypted=False)
+            }
 
             room = MagicMock()
             room.room_id = "!test:matrix.org"
@@ -846,6 +934,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         ]
 
         mock_matrix_client = AsyncMock()
+        mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
         mock_connect.return_value = mock_matrix_client
         mock_fig = MagicMock()
         mock_ax = MagicMock()
@@ -909,6 +998,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         ]
 
         mock_matrix_client = AsyncMock()
+        mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
         mock_connect.return_value = mock_matrix_client
         mock_fig = MagicMock()
         mock_ax = MagicMock()

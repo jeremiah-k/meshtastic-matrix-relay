@@ -14,6 +14,7 @@ import asyncio
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import s2sphere
@@ -285,24 +286,28 @@ class TestImageUploadAndSend(unittest.TestCase):
         """
         Ensure send_image uploads the image and sends it to the specified room using the provided filename.
 
-        Calls send_image with a mock client, room ID, image, and filename; asserts that upload_image is awaited with the client, image, and filename, and that send_room_image is awaited with the client, room ID, upload response, and filename.
+        Calls send_image with a mock client, room ID, image, and filename; asserts that upload_image is awaited with the client, image, filename, and plaintext flag for the unencrypted room, and that send_room_image is awaited with the client, room ID, upload response, and filename.
         """
 
         async def run_test() -> None:
             """
             Verify that send_image uploads the provided image and then sends the resulting upload response to the specified Matrix room.
 
-            The test calls send_image with a mock client, room ID, image, and filename, then asserts that:
-            - upload_image was awaited once with the client, image, and filename.
-            - send_room_image was awaited once with the client, room ID, upload response, and filename.
+            The test calls send_image with a mock client whose target room is unencrypted, a room ID, image, and filename, then asserts that:
+            - upload_image was awaited once with the client, image, filename, and encrypt=False.
+            - send_room_image was awaited once with the client, room ID, upload response, filename, and no encryption metadata.
             """
             room_id = "!test:example.com"
+            self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
             mock_upload_image.return_value = self.mock_upload_response
 
             await send_image(self.mock_client, room_id, self.mock_image, "test.png")
 
             mock_upload_image.assert_awaited_once_with(
-                client=self.mock_client, image=self.mock_image, filename="test.png"
+                client=self.mock_client,
+                image=self.mock_image,
+                filename="test.png",
+                encrypt=False,
             )
             mock_send_room_image.assert_awaited_once_with(
                 self.mock_client,
@@ -310,6 +315,7 @@ class TestImageUploadAndSend(unittest.TestCase):
                 upload_response=self.mock_upload_response,
                 filename="test.png",
                 reply_to_event_id=None,
+                encryption_info=None,
             )
 
         asyncio.run(run_test())
@@ -451,6 +457,80 @@ class TestMapPlugin(unittest.TestCase):
                 mock_room.room_id,
                 mock_image,
                 "location.png",
+            )
+            self.plugin.send_matrix_reaction.assert_called_once_with(
+                "!test:example.com", mock_event.event_id, "✅"
+            )
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.upload_image")
+    @patch("mmrelay.matrix_utils.send_room_image")
+    @patch("mmrelay.plugins.map_plugin.get_map")
+    @patch("mmrelay.plugins.map_plugin._connect_meshtastic_async")
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_handle_room_message_encrypted_room_uploads_encrypted_map(
+        self,
+        mock_connect_matrix,
+        mock_connect_meshtastic_async,
+        mock_get_map,
+        mock_send_room_image,
+        mock_upload_image,
+    ):
+        """
+        Verify the map command uploads an encrypted attachment in an encrypted room.
+
+        Asserts upload_image is invoked with encryption enabled for the encrypted room, send_room_image receives the decryption metadata, and the success reaction fires.
+        """
+
+        async def run_test() -> None:
+            mock_room = MagicMock()
+            mock_room.room_id = "!test:example.com"
+            mock_event = MagicMock()
+            mock_event.body = "!map"
+
+            mock_matrix_client = MagicMock()
+            mock_matrix_client.room_send = AsyncMock()
+            mock_matrix_client.rooms = {
+                mock_room.room_id: SimpleNamespace(encrypted=True)
+            }
+            mock_connect_matrix.return_value = mock_matrix_client
+
+            mock_meshtastic_client = MagicMock()
+            mock_meshtastic_client.nodes = {
+                "node1": {
+                    "position": {"latitude": TEST_LAT_SF, "longitude": TEST_LON_SF},
+                    "user": {"shortName": "SF"},
+                }
+            }
+            mock_connect_meshtastic_async.return_value = mock_meshtastic_client
+
+            mock_image = MagicMock()
+            mock_get_map.return_value = mock_image
+
+            encryption_info = {
+                "v": "v2",
+                "key": {"k": "example-key", "ext": True, "kty": "oct"},
+                "iv": "example-iv",
+                "hashes": {"sha256": "example-hash"},
+            }
+            mock_upload_image.return_value = SimpleNamespace(
+                content_uri="mxc://example.com/encrypted",
+                encryption_info=dict(encryption_info),
+            )
+
+            with patch.object(self.plugin, "matches", return_value=True):
+                result = await self.plugin.handle_room_message(
+                    mock_room, mock_event, "!map"
+                )
+
+            self.assertTrue(result)
+            mock_upload_image.assert_awaited_once()
+            self.assertIs(mock_upload_image.await_args.kwargs["encrypt"], True)
+            mock_send_room_image.assert_awaited_once()
+            self.assertEqual(
+                mock_send_room_image.await_args.kwargs["encryption_info"],
+                encryption_info,
             )
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:example.com", mock_event.event_id, "✅"
