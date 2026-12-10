@@ -522,6 +522,12 @@ Expected output:
 
 ## Upgrading
 
+The chart's deployment sets `strategy.type: Recreate`, so every rollout
+terminates the existing pod before the replacement starts. Expect a short
+interruption while the new pod initializes: the relay holds the single
+client connection to the Meshtastic device and shares one Matrix identity
+and SQLite database, so two pods must never run at once.
+
 ### Upgrade to 1.5.0
 
 If upgrading from 1.2.x or earlier, follow [the 1.3 migration guide](MIGRATION_1.3.md)

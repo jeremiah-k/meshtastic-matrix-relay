@@ -16,6 +16,12 @@ Back up your PVC, Secret and deployment manifest before changing the image;
 verify the 1.5.0 image exists first. If upgrading from 1.2.x or earlier,
 complete the [1.3 migration](MIGRATION_1.3.md) on 1.4.1 before moving to 1.5.
 
+The deployment sets `strategy.type: Recreate`, so every rollout terminates
+the existing pod before the replacement starts. Expect a short interruption
+while the new pod initializes: the relay holds the single client connection
+to the Meshtastic device and shares one Matrix identity and SQLite database,
+so two pods must never run at once.
+
 ## Image Selection
 
 The base Kubernetes manifest uses a Kustomize image transform. The checked-in
