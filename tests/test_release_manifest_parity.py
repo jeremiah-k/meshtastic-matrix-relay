@@ -27,3 +27,16 @@ def test_deployment_defaults_retain_the_published_release():
     ]
     assert len(mmrelay_images) == 1
     assert mmrelay_images[0].get("newTag") == version
+
+
+def test_deployment_rollout_strategy_is_recreate():
+    # One replica with the default RollingUpdate surge starts the replacement
+    # pod before the old one exits: two relay processes then share one Matrix
+    # identity, the SQLite state, and the single-slot radio connection.
+    with (ROOT / "deploy/k8s/deployment.yaml").open(encoding="utf-8") as f:
+        manifest = yaml.safe_load(f)
+    assert manifest["spec"]["strategy"]["type"] == "Recreate"
+    helm_template = (ROOT / "deploy/helm/mmrelay/templates/deployment.yaml").read_text(
+        encoding="utf-8"
+    )
+    assert "  strategy:\n    type: Recreate" in helm_template
