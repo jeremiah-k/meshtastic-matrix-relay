@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Final, Optional
 
 from mmrelay.constants.database import DEFAULT_MSGS_TO_KEEP
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY, RECOMMENDED_MINIMUM_DELAY
@@ -36,6 +36,14 @@ from mmrelay.constants.queue import (
 from mmrelay.log_utils import get_logger
 
 logger = get_logger(name="MessageQueue")
+
+# Retry budgets: a failed or stale send may not hold the queue indefinitely.
+# MAX_SEND_ATTEMPTS counts executed sends that failed before submission;
+# readiness polls and admission refusals never consume it.
+MAX_SEND_ATTEMPTS: Final[int] = 5
+# Generous enough to span multiple reconnect backoff cycles (the reconnect
+# backoff caps at 300s), so only genuinely stuck heads age out.
+MAX_PENDING_AGE_SEC: Final[float] = 600.0
 
 
 class SendOperation(str, Enum):
@@ -136,6 +144,12 @@ class QueuedMessage:
     # id() of the interface the description was captured against, used to
     # detect ownership changes between enqueue and admission.
     interface_id: Optional[int] = None
+    # Executed sends that failed before submission; readiness polls never
+    # increment it.
+    attempts: int = 0
+    # Monotonic time of first enqueue; preserved across requeues so the age
+    # budget reflects total time pending.
+    queued_at_mono: Optional[float] = None
 
 
 class QueuePhase(str, Enum):
@@ -581,6 +595,7 @@ class MessageQueue:
                 mapping_info=mapping_info,
                 operation=operation,
                 interface_id=interface_id,
+                queued_at_mono=time.monotonic(),
             )
 
             # Try to enqueue the message
@@ -707,6 +722,37 @@ class MessageQueue:
             # O(1) prepend using deque's appendleft
             self._queue.appendleft(message)
             return True
+
+    @staticmethod
+    def _pending_age_expired(message: QueuedMessage) -> bool:
+        """
+        Check whether a message has been pending longer than the age budget.
+
+        Items without a monotonic timestamp (constructed directly rather than
+        through enqueue) are treated as fresh.
+        """
+        if message.queued_at_mono is None:
+            return False
+        return (time.monotonic() - message.queued_at_mono) >= MAX_PENDING_AGE_SEC
+
+    def _requeue_pending(self, message: QueuedMessage) -> bool:
+        """
+        Requeue a known-unsent message at the front under the age budget.
+
+        Returns:
+            bool: True if the message was requeued, False when it was dropped
+            for exceeding the pending-age budget (the drop is counted and
+            logged by this method).
+        """
+        if self._pending_age_expired(message):
+            logger.error(
+                "Dropping message pending longer than %.0fs: %s",
+                MAX_PENDING_AGE_SEC,
+                message.description,
+            )
+            self._dropped_messages += 1
+            return False
+        return self._requeue_message(message)
 
     def is_running(self) -> bool:
         """
@@ -912,7 +958,7 @@ class MessageQueue:
         """
         Process queued messages and send them while respecting connection state and the configured inter-message delay.
 
-        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Core sends resolve their owning interface at admission and revalidate the intended channel when interface ownership changed since enqueue. Cancellation may drop an in-flight message.
+        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Core sends resolve their owning interface at admission and revalidate the intended channel when interface ownership changed since enqueue. A send is retried only when it is known to have failed before submission; connection-class failures consume a per-item retry budget and stale pending messages age out, so a failed item cannot hold the queue indefinitely. Uncertain outcomes (in-flight cancellation, non-connection errors, None results) are terminal states and never retried automatically. Cancellation may drop an in-flight message.
         """
         logger.debug("Message queue processor started")
         current_message = None
@@ -936,12 +982,21 @@ class MessageQueue:
                     # Get next message (non-blocking)
                     try:
                         current_message = self._queue.popleft()
-                        submitted_to_executor = False
-                        self._has_current = True
                     except IndexError:
                         # No messages, wait a bit and continue
                         await asyncio.sleep(QUEUE_POLL_INTERVAL_SEC)
                         continue
+                    if self._pending_age_expired(current_message):
+                        logger.error(
+                            "Dropping message pending longer than %.0fs: %s",
+                            MAX_PENDING_AGE_SEC,
+                            current_message.description,
+                        )
+                        self._dropped_messages += 1
+                        current_message = None
+                        continue
+                    submitted_to_executor = False
+                    self._has_current = True
 
                 # Check if we should send (connection state, etc.)
                 if not self._should_send_message():
@@ -1030,7 +1085,25 @@ class MessageQueue:
                     else:
                         # Run synchronous Meshtastic I/O operations in executor to prevent blocking event loop
                         loop = asyncio.get_running_loop()
-                        send_future = self._admit_send(loop, current_message, prepared)
+                        try:
+                            send_future = self._admit_send(
+                                loop, current_message, prepared
+                            )
+                        except Exception as admit_error:
+                            # Raised synchronously: the send never reached the
+                            # executor, so retrying cannot duplicate a
+                            # submission.
+                            logger.warning(
+                                "Send admission failed before submission; "
+                                "requeueing: %s (%s)",
+                                current_message.description,
+                                admit_error,
+                            )
+                            self._requeue_pending(current_message)
+                            current_message = None
+                            self._has_current = False
+                            await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                            continue
                         if send_future is None:
                             # A stop on another thread won between the last
                             # connection check and executor admission: the
@@ -1089,6 +1162,14 @@ class MessageQueue:
                                     )
 
                 except Exception as e:
+                    if current_message is None:
+                        # A failure raced the message-clear window; nothing is
+                        # held to classify or requeue.
+                        logger.exception("Error in message queue send step")
+                        self._has_current = False
+                        self._in_flight = False
+                        await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                        continue
                     # Check if this is a connection-related error that should trigger requeue
                     # First check exception types, then fall back to string matching
                     is_connection_error = isinstance(
@@ -1102,12 +1183,23 @@ class MessageQueue:
                         )
 
                     if is_connection_error:
-                        logger.warning(
-                            f"Connection error sending message '{current_message.description}': {e}. "
-                            f"Requeueing to retry later."
-                        )
-                        # Requeue the message for retry
-                        self._requeue_message(current_message)
+                        current_message.attempts += 1
+                        if current_message.attempts >= MAX_SEND_ATTEMPTS:
+                            logger.error(
+                                "Dropping message after %d failed send attempts: "
+                                "%s (last error: %s)",
+                                current_message.attempts,
+                                current_message.description,
+                                e,
+                            )
+                            self._dropped_messages += 1
+                        else:
+                            logger.warning(
+                                f"Connection error sending message '{current_message.description}': {e}. "
+                                f"Requeueing to retry later."
+                            )
+                            # Requeue the message for retry
+                            self._requeue_pending(current_message)
                         current_message = None
                         self._has_current = False
                         self._in_flight = False
@@ -1133,7 +1225,7 @@ class MessageQueue:
                             "Message in flight was dropped during shutdown: %s",
                             current_message.description,
                         )
-                    elif self._requeue_message(current_message):
+                    elif self._requeue_pending(current_message):
                         logger.debug(
                             "Preserved unsent message for queue restart: %s",
                             current_message.description,
