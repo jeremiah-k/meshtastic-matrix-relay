@@ -31,7 +31,7 @@ dependencies = [
   "medre-adapter-matrix==0.2.0",
   "matplotlib==3.11.2",
   "requests==2.34.2",
-  "markdown==3.11.3",
+  "markdown==3.11.4",
   "nh3==0.3.8",
   "haversine==2.9.0",
   "schedule==1.2.2",
