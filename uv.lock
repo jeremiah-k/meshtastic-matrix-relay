@@ -1410,7 +1410,7 @@ requires-dist = [
     { name = "schedule", specifier = "==1.2.2" },
     { name = "segno", specifier = "==1.6.6" },
     { name = "types-jsonschema", marker = "extra == 'dev'", specifier = "==4.26.0.20261006" },
-    { name = "types-markdown", marker = "extra == 'dev'", specifier = "==3.11.3.20261108" },
+    { name = "types-markdown", marker = "extra == 'dev'", specifier = "==3.11.4.20261206" },
     { name = "types-pyyaml", marker = "extra == 'dev'", specifier = "==6.0.12.20261113" },
 ]
 provides-extras = ["e2e", "test", "dev"]
@@ -2696,11 +2696,11 @@ wheels = [
 
 [[package]]
 name = "types-markdown"
-version = "3.11.3.20261108"
+version = "3.11.4.20261206"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/56/49/b7e71464ac2a88112202cc19885169703897be958801ddc13d6f6b911e52/types_markdown-3.11.3.20261108.tar.gz", hash = "sha256:eac0188fc8dacbf9bbbea68a0aee98c7d3b0008f8b1def1a141cd669dd7c708a", size = 21043, upload-time = "2026-11-08T08:12:43.96Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/c8/ba/1f34cd827182d99ba58710a2118bac40f44e48c87344c589e7e6ec7f0c82/types_markdown-3.11.4.20261206.tar.gz", hash = "sha256:bcc495296258736fc66ade3b55cc1791ab8234d3de8272524c252814722c52bc", size = 21210, upload-time = "2026-12-06T09:35:40.235Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/01/c8/d6538cf551ca721782891de6455a129679eab0d2fedd39570e66e5057c77/types_markdown-3.11.3.20261108-py3-none-any.whl", hash = "sha256:f906be98f35c745906ce2b88bd803f5e2af78d2f2f146d700110152ac20ffc38", size = 26452, upload-time = "2026-11-08T08:12:43.074Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/db/ab7480ff2245b77db39f681d7da2599f3d8e1fcf05ddf91fb5bfb08792ec/types_markdown-3.11.4.20261206-py3-none-any.whl", hash = "sha256:b876ec199dfa6625f81de9169467c09a1dbd74608ab258bf6d3f4ad6deab7e20", size = 26534, upload-time = "2026-12-06T09:35:39.454Z" },
 ]
 
 [[package]]
