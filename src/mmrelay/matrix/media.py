@@ -1,7 +1,7 @@
 import io
 import os
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from nio import AsyncClient, RoomSendError, UploadError, UploadResponse
 from PIL import Image
@@ -42,7 +42,7 @@ class ImageUploadError(RuntimeError):
 
 
 async def upload_image(
-    client: AsyncClient, image: Image.Image, filename: str
+    client: AsyncClient, image: Image.Image, filename: str, encrypt: bool = False
 ) -> UploadResponse | UploadError | SimpleNamespace:
     """
     Upload an image to the Matrix content repository and return the upload result.
@@ -51,9 +51,13 @@ async def upload_image(
         client (AsyncClient): Matrix nio client used to perform the upload.
         image (PIL.Image.Image): Pillow image to upload.
         filename (str): Filename used to infer the image MIME type and as the uploaded filename.
+        encrypt (bool): Encrypt the image bytes before uploading. Required for
+            attachments sent to encrypted rooms; on success the returned object
+            then carries the decryption metadata in an `encryption_info` attribute.
 
     Returns:
-        UploadResponse on success (contains `content_uri`).
+        UploadResponse on success (contains `content_uri`, plus `encryption_info`
+        when `encrypt` is True and encryption metadata was produced).
         On failure, a SimpleNamespace-like object with `message` and optional `status_code` attributes describing the error.
     """
     image_format = os.path.splitext(filename)[1][1:].upper() or "PNG"
@@ -76,17 +80,52 @@ async def upload_image(
     image_data = buffer.getvalue()
 
     try:
-        response, _ = await client.upload(
+        response, encryption_info = await client.upload(
             io.BytesIO(image_data),
             content_type=content_type,
             filename=filename,
             filesize=len(image_data),
+            encrypt=encrypt,
         )
     except facade.NIO_COMM_EXCEPTIONS as e:
         facade.logger.exception("Image upload failed due to a network error")
         return SimpleNamespace(message=str(e), status_code=None)
     else:
+        if encrypt and encryption_info:
+            cast(Any, response).encryption_info = encryption_info
         return response
+
+
+def _image_mimetype(filename: str) -> str:
+    """
+    Return the image MIME type implied by a filename, defaulting to PNG.
+    """
+    image_format = os.path.splitext(filename)[1][1:].upper() or "PNG"
+    if image_format == "JPG":
+        image_format = "JPEG"
+    return facade._MIME_TYPE_MAP.get(image_format, "image/png")
+
+
+def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
+    """
+    Return whether the room requires encrypted attachments.
+
+    Reads the room's encryption flag from the client's joined-room state.
+    Raises ImageUploadError when the state cannot be determined, so callers
+    fail closed instead of uploading plaintext into an encrypted room.
+    """
+    rooms = getattr(client, "rooms", None)
+    room = rooms.get(room_id) if isinstance(rooms, dict) else None
+    encrypted = getattr(room, "encrypted", None)
+    if not isinstance(encrypted, bool):
+        facade.logger.error(
+            "Room encryption state unavailable for %s; refusing image upload",
+            room_id,
+        )
+        raise ImageUploadError(
+            SimpleNamespace(message="Room encryption state unavailable")
+        )
+    return encrypted
 
 
 async def send_room_image(
@@ -95,11 +134,14 @@ async def send_room_image(
     upload_response: UploadResponse | UploadError | SimpleNamespace | None,
     filename: str = "image.png",
     reply_to_event_id: str | None = None,
+    encryption_info: dict[str, Any] | None = None,
 ) -> None:
     """
     Send an uploaded image to a Matrix room.
 
     If `upload_response` exposes a `content_uri`, sends an `m.image` message referencing that URI and using `filename` as the body. If `content_uri` is missing, logs an error and raises ImageUploadError.
+
+    When encryption metadata is supplied (via `encryption_info` or the upload response's `encryption_info` attribute), the event carries the metadata in a `file` object as required for encrypted rooms and omits the top-level `url`.
 
     Parameters:
         client (AsyncClient): Matrix client used to send the message.
@@ -107,17 +149,30 @@ async def send_room_image(
         upload_response (UploadResponse | UploadError | SimpleNamespace | None): Result from an upload operation; must provide a `content_uri` attribute on success.
         filename (str): Filename to include as the message body (defaults to "image.png").
         reply_to_event_id (str | None): Optional event ID to reply to.
+        encryption_info (dict | None): Decryption metadata produced by an encrypted upload.
 
     Raises:
         ImageUploadError: If `upload_response` does not contain a `content_uri`.
     """
+    if encryption_info is None:
+        encryption_info = getattr(upload_response, "encryption_info", None)
+    if not isinstance(encryption_info, dict) or not encryption_info:
+        encryption_info = None
     content_uri = getattr(upload_response, "content_uri", None)
     if content_uri:
-        content: dict[str, Any] = {
-            "msgtype": "m.image",
-            "url": content_uri,
-            "body": filename,
-        }
+        if encryption_info:
+            content: dict[str, Any] = {
+                "msgtype": "m.image",
+                "body": filename,
+                "file": {**encryption_info, "url": content_uri},
+                "info": {"mimetype": _image_mimetype(filename)},
+            }
+        else:
+            content = {
+                "msgtype": "m.image",
+                "url": content_uri,
+                "body": filename,
+            }
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
         send_response = await client.room_send(
@@ -154,19 +209,38 @@ async def send_image(
     """
     Upload a Pillow Image to the Matrix content repository and send it to a room.
 
-    Uploads the provided PIL Image, stores it in the client's content repository, and sends it to the specified room as an `m.image` message using the given filename.
+    Uploads the provided PIL Image, stores it in the client's content repository, and sends it to the specified room as an `m.image` message using the given filename. The room's encryption state is resolved before uploading: encrypted rooms receive encrypted attachments whose decryption metadata rides in the event's `file` object, and a room whose encryption state cannot be determined refuses the send without uploading anything.
 
     Parameters:
         reply_to_event_id (str | None): Optional event ID to reply to.
 
     Raises:
-        ImageUploadError: If the upload or send operation fails.
+        ImageUploadError: If the room's encryption state is unavailable, or the upload or send operation fails.
     """
-    response = await facade.upload_image(client=client, image=image, filename=filename)
+    room_encrypted = _room_encryption_enabled(client, room_id)
+    response = await facade.upload_image(
+        client=client, image=image, filename=filename, encrypt=room_encrypted
+    )
+    encryption_info = getattr(response, "encryption_info", None)
+    if room_encrypted:
+        content_uri = getattr(response, "content_uri", None)
+        if (
+            not isinstance(content_uri, str)
+            or not content_uri
+            or not isinstance(encryption_info, dict)
+            or not encryption_info
+        ):
+            facade.logger.error(
+                "Encrypted upload for room %s did not produce ciphertext and "
+                "decryption metadata; refusing to send a plaintext attachment",
+                room_id,
+            )
+            raise ImageUploadError(response)
     await facade.send_room_image(
         client,
         room_id,
         upload_response=response,
         filename=filename,
         reply_to_event_id=reply_to_event_id,
+        encryption_info=encryption_info if room_encrypted else None,
     )
