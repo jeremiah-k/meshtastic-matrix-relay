@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from enum import Enum
 from functools import partial
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Final, Optional
 
 from mmrelay.constants.database import DEFAULT_MSGS_TO_KEEP
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY, RECOMMENDED_MINIMUM_DELAY
@@ -37,18 +37,119 @@ from mmrelay.log_utils import get_logger
 
 logger = get_logger(name="MessageQueue")
 
+# Retry budgets: a failed or stale send may not hold the queue indefinitely.
+# MAX_SEND_ATTEMPTS counts executed sends that failed before submission;
+# readiness polls and admission refusals never consume it.
+MAX_SEND_ATTEMPTS: Final[int] = 5
+# Generous enough to span multiple reconnect backoff cycles (the reconnect
+# backoff caps at 300s), so only genuinely stuck heads age out.
+MAX_PENDING_AGE_SEC: Final[float] = 600.0
+
+
+class SendOperation(str, Enum):
+    """
+    Core radio send descriptions that rebind to the live interface.
+
+    Values name the send entry point on the Meshtastic client (or the relay's
+    structured reply helper) so admission can rebuild the callable against
+    whichever interface is live at send time.
+    """
+
+    TEXT = "sendText"
+    DATA = "sendData"
+    REPLY = "send_text_reply"
+
+
+class SendPreparation(Enum):
+    """
+    Outcome of resolving a queued send against the live interface.
+
+    HOLD means no live interface can own the send yet and it should keep
+    waiting; REJECT means the stored description is no longer valid for the
+    connected interface and the item must not be retried.
+    """
+
+    HOLD = "hold"
+    REJECT = "reject"
+
+
+def _extract_send_description(
+    send_function: Callable[..., Any],
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+) -> Optional[tuple[SendOperation, tuple[Any, ...], dict[str, Any], int]]:
+    """
+    Recognize core radio send callables and reduce them to send descriptions.
+
+    A description captures what to send (operation plus payload) and which
+    interface owned the callable at enqueue time, but not the interface
+    itself, so a queued send survives disconnects and reconnects.
+
+    Rebinding-eligible callables are the structured reply helper (interface
+    passed positionally or via the ``interface`` keyword) and ``sendText``/
+    ``sendData`` methods bound to the current Meshtastic client. Any other
+    callable is left untouched for the legacy verbatim path.
+
+    Returns:
+        tuple: (operation, payload args, payload kwargs, interface id), or
+        None when the callable cannot be rebound.
+    """
+    from mmrelay.meshtastic.messaging import send_text_reply
+    from mmrelay.meshtastic_utils import meshtastic_client
+
+    if send_function is send_text_reply:
+        if args:
+            interface = args[0]
+            return (SendOperation.REPLY, args[1:], dict(kwargs), id(interface))
+        interface = kwargs.get("interface")
+        if interface is not None:
+            payload_kwargs = {
+                key: value for key, value in kwargs.items() if key != "interface"
+            }
+            return (SendOperation.REPLY, args, payload_kwargs, id(interface))
+        return None
+
+    bound_self = getattr(send_function, "__self__", None)
+    if bound_self is not None and bound_self is meshtastic_client:
+        name = getattr(send_function, "__name__", "")
+        if name == SendOperation.TEXT.value:
+            return (SendOperation.TEXT, args, dict(kwargs), id(bound_self))
+        if name == SendOperation.DATA.value:
+            return (SendOperation.DATA, args, dict(kwargs), id(bound_self))
+    return None
+
 
 @dataclass
 class QueuedMessage:
-    """Represents a message in the queue with metadata."""
+    """
+    Represents a message in the queue with metadata.
+
+    For core radio traffic the item carries a description of what to send
+    (``operation`` plus payload args/kwargs) instead of a callable bound to a
+    specific interface instance; the owning interface is resolved when the
+    send is admitted. ``send_function`` is ``None`` for such items and holds
+    the caller's callable for legacy (plugin-supplied) sends, which are
+    executed verbatim.
+    """
 
     timestamp: float
-    send_function: Callable[..., Any]
+    send_function: Optional[Callable[..., Any]]
     args: tuple[Any, ...]
     kwargs: dict[str, Any]
     description: str
     # Optional message mapping information for replies/reactions
     mapping_info: Optional[dict[str, Any]] = None
+    # Send description for core traffic; None keeps the legacy callable path.
+    operation: Optional[SendOperation] = None
+    # id() of the interface the description was captured against, used to
+    # detect ownership changes between enqueue and admission.
+    interface_id: Optional[int] = None
+    # Executed sends that failed before submission; readiness polls never
+    # increment it.
+    attempts: int = 0
+    # Monotonic time of first enqueue; preserved across requeues so the age
+    # budget reflects total time pending.
+    queued_at_mono: Optional[float] = None
 
 
 class QueuePhase(str, Enum):
@@ -439,6 +540,12 @@ class MessageQueue:
         """
         Enqueues a send operation for ordered, rate-limited delivery.
 
+        Core radio sends — sendText/sendData bound to the live Meshtastic
+        client and the structured reply helper — are stored as descriptions of
+        what to send and rebound to whichever interface is live at send
+        admission. Any other callable (plugin-supplied sends) is stored
+        verbatim and executed as given.
+
         Parameters:
             description: Human-readable description used for logging.
             mapping_info: Optional metadata to correlate the sent message with an external event (e.g., Matrix IDs); stored after a successful send.
@@ -471,13 +578,24 @@ class MessageQueue:
                 return False
 
             run_generation = self._run_generation
+            send_description = _extract_send_description(send_function, args, kwargs)
+            if send_description is not None:
+                operation, args, kwargs, interface_id = send_description
+                stored_send_function: Optional[Callable[..., Any]] = None
+            else:
+                operation = None
+                interface_id = None
+                stored_send_function = send_function
             message = QueuedMessage(
                 timestamp=time.time(),
-                send_function=send_function,
+                send_function=stored_send_function,
                 args=args,
                 kwargs=kwargs,
                 description=description,
                 mapping_info=mapping_info,
+                operation=operation,
+                interface_id=interface_id,
+                queued_at_mono=time.monotonic(),
             )
 
             # Try to enqueue the message
@@ -605,6 +723,37 @@ class MessageQueue:
             self._queue.appendleft(message)
             return True
 
+    @staticmethod
+    def _pending_age_expired(message: QueuedMessage) -> bool:
+        """
+        Check whether a message has been pending longer than the age budget.
+
+        Items without a monotonic timestamp (constructed directly rather than
+        through enqueue) are treated as fresh.
+        """
+        if message.queued_at_mono is None:
+            return False
+        return (time.monotonic() - message.queued_at_mono) >= MAX_PENDING_AGE_SEC
+
+    def _requeue_pending(self, message: QueuedMessage) -> bool:
+        """
+        Requeue a known-unsent message at the front under the age budget.
+
+        Returns:
+            bool: True if the message was requeued, False when it was dropped
+            for exceeding the pending-age budget (the drop is counted and
+            logged by this method).
+        """
+        if self._pending_age_expired(message):
+            logger.error(
+                "Dropping message pending longer than %.0fs: %s",
+                MAX_PENDING_AGE_SEC,
+                message.description,
+            )
+            self._dropped_messages += 1
+            return False
+        return self._requeue_message(message)
+
     def is_running(self) -> bool:
         """
         Indicates whether the message queue is active.
@@ -722,9 +871,10 @@ class MessageQueue:
         self,
         loop: asyncio.AbstractEventLoop,
         message: QueuedMessage,
+        send_callable: Callable[[], Any],
     ) -> Optional[asyncio.Future[Any]]:
         """
-        Admit one queued send to the executor, or refuse when shutdown won.
+        Admit one prepared send to the executor, or refuse when shutdown won.
 
         The RUNNING/STOPPING decision and the executor submission are a single
         atomic transition under the lifecycle lock, so no send is admitted
@@ -739,22 +889,76 @@ class MessageQueue:
             exec_ref = self._executor
             if exec_ref is None:
                 raise RuntimeError("MessageQueue executor is not initialized")
-            send_future = loop.run_in_executor(
-                exec_ref,
-                partial(
-                    message.send_function,
-                    *message.args,
-                    **message.kwargs,
-                ),
-            )
+            send_future = loop.run_in_executor(exec_ref, send_callable)
             self._in_flight = True
             return send_future
+
+    @staticmethod
+    def _channel_index_valid(channel_index: Any) -> bool:
+        """
+        Check a channel index against the validated non-negative-integer contract.
+
+        A None value means the send does not target a specific channel and is
+        therefore always revalidation-neutral.
+        """
+        if channel_index is None:
+            return True
+        if isinstance(channel_index, bool) or not isinstance(channel_index, int):
+            return False
+        return channel_index >= 0
+
+    def _prepare_send(
+        self, message: QueuedMessage
+    ) -> Callable[[], Any] | SendPreparation:
+        """
+        Resolve a queued send into a callable owned by the live interface.
+
+        Description-based sends bind to the current Meshtastic client at
+        admission time, never to the instance that was live at enqueue, so a
+        queued message survives disconnects and lands on the replacement
+        interface. When interface ownership changed since enqueue, the
+        intended channel index is revalidated before admission; an invalid
+        description is rejected instead of retried.
+
+        Returns:
+            A zero-argument callable ready for executor submission,
+            SendPreparation.HOLD when no live interface can own the send, or
+            SendPreparation.REJECT when the stored description is no longer
+            valid for the connected interface.
+        """
+        from mmrelay.meshtastic_utils import meshtastic_client
+
+        if message.operation is None:
+            # Legacy callables execute verbatim and never require a live client.
+            send_function = message.send_function
+            if send_function is None:
+                return SendPreparation.REJECT
+            return partial(send_function, *message.args, **message.kwargs)
+        interface = meshtastic_client
+        if interface is None:
+            return SendPreparation.HOLD
+        if message.interface_id is not None and id(interface) != message.interface_id:
+            if not self._channel_index_valid(message.kwargs.get("channelIndex")):
+                return SendPreparation.REJECT
+            logger.debug(
+                "Interface changed since enqueue; rebinding queued send to the "
+                "current Meshtastic interface: %s",
+                message.description,
+            )
+        if message.operation is SendOperation.REPLY:
+            from mmrelay.meshtastic.messaging import send_text_reply
+
+            return partial(send_text_reply, interface, *message.args, **message.kwargs)
+        send_method = getattr(interface, message.operation.value, None)
+        if not callable(send_method):
+            return SendPreparation.HOLD
+        return partial(send_method, *message.args, **message.kwargs)
 
     async def _process_queue(self) -> None:
         """
         Process queued messages and send them while respecting connection state and the configured inter-message delay.
 
-        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Cancellation may drop an in-flight message.
+        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Core sends resolve their owning interface at admission and revalidate the intended channel when interface ownership changed since enqueue. A send is retried only when it is known to have failed before submission; connection-class failures consume a per-item retry budget and stale pending messages age out, so a failed item cannot hold the queue indefinitely. Uncertain outcomes (in-flight cancellation, non-connection errors, None results) are terminal states and never retried automatically. Cancellation may drop an in-flight message.
         """
         logger.debug("Message queue processor started")
         current_message = None
@@ -778,12 +982,21 @@ class MessageQueue:
                     # Get next message (non-blocking)
                     try:
                         current_message = self._queue.popleft()
-                        submitted_to_executor = False
-                        self._has_current = True
                     except IndexError:
                         # No messages, wait a bit and continue
                         await asyncio.sleep(QUEUE_POLL_INTERVAL_SEC)
                         continue
+                    if self._pending_age_expired(current_message):
+                        logger.error(
+                            "Dropping message pending longer than %.0fs: %s",
+                            MAX_PENDING_AGE_SEC,
+                            current_message.description,
+                        )
+                        self._dropped_messages += 1
+                        current_message = None
+                        continue
+                    submitted_to_executor = False
+                    self._has_current = True
 
                 # Check if we should send (connection state, etc.)
                 if not self._should_send_message():
@@ -848,66 +1061,115 @@ class MessageQueue:
                     logger.debug(
                         f"Sending queued message: {current_message.description}"
                     )
-                    # Run synchronous Meshtastic I/O operations in executor to prevent blocking event loop
-                    loop = asyncio.get_running_loop()
-                    send_future = self._admit_send(loop, current_message)
-                    if send_future is None:
-                        # A stop on another thread won between the last
-                        # connection check and executor admission: the
-                        # dequeued-but-unsent message is preserved instead.
-                        logger.debug(
-                            "Shutdown won send admission, requeuing unsent message: %s",
+                    # Resolve the queued send against the live interface at
+                    # admission: description-based sends never execute through
+                    # a callable bound to a possibly-retired interface.
+                    prepared = self._prepare_send(current_message)
+                    if prepared is SendPreparation.REJECT:
+                        logger.error(
+                            "Dropping message: send description is not valid for "
+                            "the connected Meshtastic interface: %s",
                             current_message.description,
                         )
-                        self._requeue_message(current_message)
-                        # The loop exits below: keep current_message bound so
-                        # the except handler below keeps its non-Optional type.
-                        self._has_current = False
-                        break
-                    # Keep task-local ownership across stop finalization.
-                    submitted_to_executor = True
-                    result = await send_future
-
-                    # Update last send time
-                    self._last_send_time = time.time()
-                    self._last_send_mono = time.monotonic()
-
-                    if result is None:
-                        logger.warning(
-                            f"Message send returned None: {current_message.description}"
-                        )
-                    else:
+                        self._dropped_messages += 1
+                        # Keep current_message bound for the except handler;
+                        # the shared clear below finishes the drop.
+                    elif prepared is SendPreparation.HOLD:
                         logger.debug(
-                            f"Successfully sent queued message: {current_message.description}"
+                            "No live Meshtastic interface to own the send, "
+                            "waiting: %s",
+                            current_message.description,
                         )
+                        await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                        continue
+                    else:
+                        # Run synchronous Meshtastic I/O operations in executor to prevent blocking event loop
+                        loop = asyncio.get_running_loop()
+                        try:
+                            send_future = self._admit_send(
+                                loop, current_message, prepared
+                            )
+                        except Exception as admit_error:
+                            # Raised synchronously: the send never reached the
+                            # executor, so retrying cannot duplicate a
+                            # submission.
+                            logger.warning(
+                                "Send admission failed before submission; "
+                                "requeueing: %s (%s)",
+                                current_message.description,
+                                admit_error,
+                            )
+                            self._requeue_pending(current_message)
+                            current_message = None
+                            self._has_current = False
+                            await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                            continue
+                        if send_future is None:
+                            # A stop on another thread won between the last
+                            # connection check and executor admission: the
+                            # dequeued-but-unsent message is preserved instead.
+                            logger.debug(
+                                "Shutdown won send admission, requeuing unsent message: %s",
+                                current_message.description,
+                            )
+                            self._requeue_message(current_message)
+                            # The loop exits below: keep current_message bound
+                            # so the except handler keeps its non-Optional type.
+                            self._has_current = False
+                            break
+                        # Keep task-local ownership across stop finalization.
+                        submitted_to_executor = True
+                        result = await send_future
 
-                        # Handle message mapping if provided
-                        if current_message.mapping_info:
-                            # Robust ID extraction with detailed logging
-                            msg_id = None
-                            if hasattr(result, "id"):
-                                msg_id = result.id
-                            elif isinstance(result, dict) and "id" in result:
-                                msg_id = result["id"]
+                        # Update last send time
+                        self._last_send_time = time.time()
+                        self._last_send_mono = time.monotonic()
 
-                            if msg_id is not None:
-                                # Create normalized result object for mapping handler
-                                from types import SimpleNamespace
+                        if result is None:
+                            logger.warning(
+                                f"Message send returned None: {current_message.description}"
+                            )
+                        else:
+                            logger.debug(
+                                f"Successfully sent queued message: {current_message.description}"
+                            )
 
-                                normalized_result = SimpleNamespace(id=msg_id)
-                                await self._handle_message_mapping(
-                                    normalized_result, current_message.mapping_info
-                                )
-                            else:
-                                # Critical: Log detailed error when mapping cannot be stored
-                                logger.error(
-                                    f"Cannot store message mapping: send result lacks 'id' attribute. "
-                                    f"Result type: {type(result).__name__}. "
-                                    f"Replies/reactions will not work for this message. "
-                                    f"Message: {current_message.description}"
-                                )
+                            # Handle message mapping if provided
+                            if current_message.mapping_info:
+                                # Robust ID extraction with detailed logging
+                                msg_id = None
+                                if hasattr(result, "id"):
+                                    msg_id = result.id
+                                elif isinstance(result, dict) and "id" in result:
+                                    msg_id = result["id"]
+
+                                if msg_id is not None:
+                                    # Create normalized result object for mapping handler
+                                    from types import SimpleNamespace
+
+                                    normalized_result = SimpleNamespace(id=msg_id)
+                                    await self._handle_message_mapping(
+                                        normalized_result,
+                                        current_message.mapping_info,
+                                    )
+                                else:
+                                    # Critical: Log detailed error when mapping cannot be stored
+                                    logger.error(
+                                        f"Cannot store message mapping: send result lacks 'id' attribute. "
+                                        f"Result type: {type(result).__name__}. "
+                                        f"Replies/reactions will not work for this message. "
+                                        f"Message: {current_message.description}"
+                                    )
 
                 except Exception as e:
+                    if current_message is None:
+                        # A failure raced the message-clear window; nothing is
+                        # held to classify or requeue.
+                        logger.exception("Error in message queue send step")
+                        self._has_current = False
+                        self._in_flight = False
+                        await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                        continue
                     # Check if this is a connection-related error that should trigger requeue
                     # First check exception types, then fall back to string matching
                     is_connection_error = isinstance(
@@ -921,12 +1183,23 @@ class MessageQueue:
                         )
 
                     if is_connection_error:
-                        logger.warning(
-                            f"Connection error sending message '{current_message.description}': {e}. "
-                            f"Requeueing to retry later."
-                        )
-                        # Requeue the message for retry
-                        self._requeue_message(current_message)
+                        current_message.attempts += 1
+                        if current_message.attempts >= MAX_SEND_ATTEMPTS:
+                            logger.error(
+                                "Dropping message after %d failed send attempts: "
+                                "%s (last error: %s)",
+                                current_message.attempts,
+                                current_message.description,
+                                e,
+                            )
+                            self._dropped_messages += 1
+                        else:
+                            logger.warning(
+                                f"Connection error sending message '{current_message.description}': {e}. "
+                                f"Requeueing to retry later."
+                            )
+                            # Requeue the message for retry
+                            self._requeue_pending(current_message)
                         current_message = None
                         self._has_current = False
                         self._in_flight = False
@@ -952,7 +1225,7 @@ class MessageQueue:
                             "Message in flight was dropped during shutdown: %s",
                             current_message.description,
                         )
-                    elif self._requeue_message(current_message):
+                    elif self._requeue_pending(current_message):
                         logger.debug(
                             "Preserved unsent message for queue restart: %s",
                             current_message.description,
