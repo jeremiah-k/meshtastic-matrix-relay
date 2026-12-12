@@ -22,6 +22,7 @@ import s2sphere
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import mmrelay.matrix_utils
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.matrix_utils import (
     ImageUploadError,
@@ -37,6 +38,13 @@ from mmrelay.plugins.map_plugin import (
     precision_bits_to_meters,
 )
 from tests.constants import TEST_LAT_SF, TEST_LON_SF
+
+
+def _register_active_matrix_client(testcase, client):
+    """Point send_image's active-client check at this test's client."""
+    original = mmrelay.matrix_utils.matrix_client
+    mmrelay.matrix_utils.matrix_client = client
+    testcase.addCleanup(setattr, mmrelay.matrix_utils, "matrix_client", original)
 
 
 class TestTextLabel(unittest.TestCase):
@@ -299,6 +307,7 @@ class TestImageUploadAndSend(unittest.TestCase):
             """
             room_id = "!test:example.com"
             self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+            _register_active_matrix_client(self, self.mock_client)
             mock_upload_image.return_value = self.mock_upload_response
 
             await send_image(self.mock_client, room_id, self.mock_image, "test.png")
@@ -495,6 +504,7 @@ class TestMapPlugin(unittest.TestCase):
                 mock_room.room_id: SimpleNamespace(encrypted=True)
             }
             mock_connect_matrix.return_value = mock_matrix_client
+            _register_active_matrix_client(self, mock_matrix_client)
 
             mock_meshtastic_client = MagicMock()
             mock_meshtastic_client.nodes = {
