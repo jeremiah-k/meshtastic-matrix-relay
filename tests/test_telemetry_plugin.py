@@ -21,8 +21,16 @@ from unittest.mock import AsyncMock, MagicMock, patch
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+import mmrelay.matrix_utils
 from mmrelay.constants.formats import TEXT_MESSAGE_APP
 from mmrelay.plugins.telemetry_plugin import Plugin
+
+
+def _register_active_matrix_client(testcase, client):
+    """Point send_image's active-client check at this test's client."""
+    original = mmrelay.matrix_utils.matrix_client
+    mmrelay.matrix_utils.matrix_client = client
+    testcase.addCleanup(setattr, mmrelay.matrix_utils, "matrix_client", original)
 
 
 class TestTelemetryPlugin(unittest.TestCase):
@@ -548,6 +556,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 "!test:matrix.org": SimpleNamespace(encrypted=False)
             }
             mock_connect.return_value = mock_matrix_client
+            _register_active_matrix_client(self, mock_matrix_client)
             mock_upload.return_value = {"content_uri": "mxc://example.com/image"}
 
             room = MagicMock()
@@ -627,6 +636,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 "!test:matrix.org": SimpleNamespace(encrypted=True)
             }
             mock_connect.return_value = mock_matrix_client
+            _register_active_matrix_client(self, mock_matrix_client)
 
             encryption_info = {
                 "v": "v2",
@@ -709,6 +719,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             _mock_connect.return_value.rooms = {
                 "!test:matrix.org": SimpleNamespace(encrypted=False)
             }
+            _register_active_matrix_client(self, _mock_connect.return_value)
 
             room = MagicMock()
             room.room_id = "!test:matrix.org"
@@ -936,6 +947,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         mock_matrix_client = AsyncMock()
         mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
         mock_connect.return_value = mock_matrix_client
+        _register_active_matrix_client(self, mock_matrix_client)
         mock_fig = MagicMock()
         mock_ax = MagicMock()
         mock_subplots.return_value = (mock_fig, mock_ax)
@@ -1000,6 +1012,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         mock_matrix_client = AsyncMock()
         mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
         mock_connect.return_value = mock_matrix_client
+        _register_active_matrix_client(self, mock_matrix_client)
         mock_fig = MagicMock()
         mock_ax = MagicMock()
         mock_subplots.return_value = (mock_fig, mock_ax)

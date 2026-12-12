@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from nio import RoomSendError
 
+import mmrelay.matrix_utils
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.matrix_utils import (
     ImageUploadError,
@@ -12,6 +13,8 @@ from mmrelay.matrix_utils import (
     send_room_image,
     upload_image,
 )
+
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 
 @pytest.mark.asyncio
@@ -130,6 +133,7 @@ async def test_send_image():
     mock_client = MagicMock()
     mock_client.room_send = AsyncMock()
     mock_client.rooms = {"!room:matrix.org": SimpleNamespace(encrypted=False)}
+    mmrelay.matrix_utils.matrix_client = mock_client
     mock_image = MagicMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
@@ -465,18 +469,21 @@ _ENCRYPTION_INFO = {
 
 def _encrypted_room_client(upload_result, encryption=None):
     """
-    Build a fake Matrix client whose target room reports itself as encrypted.
+    Build a fake Matrix client whose target room reports itself as encrypted
+    and register it as the active client for send_image's policy checks.
     """
     client = MagicMock()
     client.rooms = {"!room:example.org": SimpleNamespace(encrypted=True)}
     client.upload = AsyncMock(return_value=(upload_result, encryption))
     client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent"))
+    mmrelay.matrix_utils.matrix_client = client
     return client
 
 
 def _plain_room_client(upload_result, encryption=None, *, encrypted=False):
     """
-    Build a fake Matrix client whose target room reports itself as unencrypted.
+    Build a fake Matrix client whose target room reports itself as unencrypted
+    and register it as the active client for send_image's policy checks.
     """
     client = _encrypted_room_client(upload_result, encryption)
     client.rooms = {"!room:example.org": SimpleNamespace(encrypted=encrypted)}
@@ -610,6 +617,104 @@ async def test_send_image_unknown_encryption_state_fails_before_upload():
 
         client.upload.assert_not_awaited()
         client.room_send.assert_not_awaited()
+
+
+async def test_send_image_refuses_room_state_from_non_active_client():
+    """
+    A client other than the active one cannot vouch for a plain-room
+    decision, even when its rooms report the flag as a bool.
+    """
+    stranger = MagicMock()
+    stranger.rooms = {"!room:example.org": SimpleNamespace(encrypted=False)}
+    stranger.upload = AsyncMock(
+        return_value=SimpleNamespace(content_uri="mxc://example.org/plain")
+    )
+    stranger.room_send = AsyncMock(return_value=SimpleNamespace())
+    mmrelay.matrix_utils.matrix_client = MagicMock()
+
+    with pytest.raises(ImageUploadError):
+        await send_image(stranger, "!room:example.org", FakePngImage(), "location.png")
+
+    stranger.upload.assert_not_awaited()
+    stranger.room_send.assert_not_awaited()
+
+
+async def test_send_image_refuses_client_replaced_during_encrypted_upload():
+    """
+    A connection replaced while the upload was in flight cannot carry the
+    send produced from its predecessor's state.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+
+    async def replace_active_client(*_args, **_kwargs):
+        mmrelay.matrix_utils.matrix_client = MagicMock()
+        return upload_response, dict(_ENCRYPTION_INFO)
+
+    client.upload = replace_active_client
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
+
+
+async def test_send_image_refuses_room_that_turned_encrypted_before_send():
+    """
+    A room that turns encrypted while the plaintext upload is in flight must
+    not receive the plaintext url event.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/plain")
+    client = _plain_room_client(upload_response)
+    room = client.rooms["!room:example.org"]
+
+    async def encrypt_room_during_upload(*_args, **_kwargs):
+        room.encrypted = True
+        return upload_response, None
+
+    client.upload = encrypt_room_during_upload
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
+
+
+async def test_send_image_refuses_room_state_lost_before_send():
+    """
+    Encrypted state that disappears from the active client during the upload
+    leaves no usable decision, so nothing is sent.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+
+    async def drop_room_during_upload(*_args, **_kwargs):
+        client.rooms.clear()
+        return upload_response, dict(_ENCRYPTION_INFO)
+
+    client.upload = drop_room_during_upload
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
+
+
+async def test_send_image_encrypted_room_send_failure_fails_closed():
+    """
+    A rejected room send in an encrypted room surfaces as an error and no
+    further event leaves the relay.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+    client.room_send = AsyncMock(
+        return_value=RoomSendError(message="denied", status_code="M_FORBIDDEN")
+    )
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.upload.assert_awaited_once()
 
 
 async def test_send_room_image_encrypted_content_from_response_attribute():

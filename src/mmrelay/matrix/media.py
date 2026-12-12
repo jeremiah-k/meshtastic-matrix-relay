@@ -113,10 +113,22 @@ def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
     """
     Return whether the room requires encrypted attachments.
 
-    Reads the room's encryption flag from the client's joined-room state.
-    Raises ImageUploadError when the state cannot be determined, so callers
-    fail closed instead of uploading plaintext into an encrypted room.
+    Reads the room's encryption flag from the client's joined-room state, and
+    only trusts that state when the client is the active one recorded by
+    connect_matrix: a room object held by any other client instance may be a
+    snapshot from a superseded connection. Raises ImageUploadError when the
+    client is not the active one or the state cannot be determined, so
+    callers fail closed instead of uploading plaintext into an encrypted
+    room.
     """
+    if client is not facade.matrix_client:
+        facade.logger.error(
+            "Refusing image upload to %s: client is not the active Matrix client",
+            room_id,
+        )
+        raise ImageUploadError(
+            SimpleNamespace(message="Client is not the active Matrix client")
+        )
     rooms = getattr(client, "rooms", None)
     room = rooms.get(room_id) if isinstance(rooms, dict) else None
     encrypted = getattr(room, "encrypted", None)
@@ -215,7 +227,7 @@ async def send_image(
     """
     Upload a Pillow Image to the Matrix content repository and send it to a room.
 
-    Uploads the provided PIL Image, stores it in the client's content repository, and sends it to the specified room as an `m.image` message using the given filename. The room's encryption state is resolved before uploading: encrypted rooms receive encrypted attachments whose decryption metadata rides in the event's `file` object, and a room whose encryption state cannot be determined refuses the send without uploading anything.
+    Uploads the provided PIL Image, stores it in the client's content repository, and sends it to the specified room as an `m.image` message using the given filename. The room's encryption state is resolved before uploading and re-read from the active client after the upload completes: encrypted rooms receive encrypted attachments whose decryption metadata rides in the event's `file` object, a room whose encryption state cannot be determined refuses the send without uploading anything, and a superseded client or a moved room state between lookup and send refuses the send as well.
 
     Parameters:
         reply_to_event_id (str | None): Optional event ID to reply to.
@@ -227,6 +239,14 @@ async def send_image(
     response = await facade.upload_image(
         client=client, image=image, filename=filename, encrypt=room_encrypted
     )
+    if _room_encryption_enabled(client, room_id) != room_encrypted:
+        facade.logger.error(
+            "Room %s encryption state changed during upload; refusing to send",
+            room_id,
+        )
+        raise ImageUploadError(
+            SimpleNamespace(message="Room encryption state changed during upload")
+        )
     encryption_info = getattr(response, "encryption_info", None)
     if room_encrypted:
         content_uri = getattr(response, "content_uri", None)
