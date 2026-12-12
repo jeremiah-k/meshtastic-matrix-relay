@@ -25,6 +25,7 @@ async def test_send_room_image_raises_on_room_send_error():
 
     mock_upload = MagicMock()
     mock_upload.content_uri = "mxc://example.com/test"
+    mock_upload.encryption_info = None
 
     with pytest.raises(ImageUploadError):
         await send_room_image(mock_client, "!room:matrix.org", mock_upload, "test.png")
@@ -67,6 +68,7 @@ async def test_send_room_image():
     mock_client.room_send = AsyncMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
+    mock_upload_response.encryption_info = None
 
     await send_room_image(
         mock_client, "!room:matrix.org", mock_upload_response, "test.png"
@@ -91,6 +93,7 @@ async def test_send_room_image_raises_on_missing_content_uri():
     mock_client.room_send = AsyncMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = None
+    mock_upload_response.encryption_info = None
 
     with pytest.raises(ImageUploadError):
         await send_room_image(
@@ -106,6 +109,7 @@ async def test_send_room_image_with_reply_to_event_id():
     mock_client.room_send = AsyncMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
+    mock_upload_response.encryption_info = None
 
     await send_room_image(
         mock_client,
@@ -137,6 +141,7 @@ async def test_send_image():
     mock_image = MagicMock()
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
+    mock_upload_response.encryption_info = None
 
     with patch(
         "mmrelay.matrix_utils.upload_image", return_value=mock_upload_response
@@ -461,10 +466,60 @@ class FakePngImage:
 
 _ENCRYPTION_INFO = {
     "v": "v2",
-    "key": {"k": "example-key-material", "ext": True, "kty": "oct"},
-    "iv": "example-iv",
-    "hashes": {"sha256": "example-hash"},
+    "key": {
+        "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "ext": True,
+        "kty": "oct",
+        "alg": "A256CTR",
+        "key_ops": ["encrypt", "decrypt"],
+    },
+    "iv": "AAAAAAAAAAAAAAAAAAAAAA",
+    "hashes": {"sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
 }
+
+_INCOMPLETE_ENCRYPTION_INFO = [
+    {},
+    {"v": "v2"},
+    {"key": {"k": "example-key-material", "ext": True, "kty": "oct"}},
+    {"iv": "example-iv"},
+    {"hashes": {"sha256": "example-hash"}},
+    {
+        "v": "v2",
+        "key": {"ext": True, "kty": "oct"},
+        "iv": "example-iv",
+        "hashes": {"sha256": "example-hash"},
+    },
+    {
+        "v": "",
+        "key": {"k": "example-key-material"},
+        "iv": "example-iv",
+        "hashes": {"sha256": "example-hash"},
+    },
+    {
+        "v": "v2",
+        "key": {"k": ""},
+        "iv": "example-iv",
+        "hashes": {"sha256": "example-hash"},
+    },
+    {
+        "v": "v2",
+        "key": {"k": "example-key-material"},
+        "iv": "",
+        "hashes": {"sha256": "example-hash"},
+    },
+    {
+        "v": "v2",
+        "key": {"k": "example-key-material"},
+        "iv": "example-iv",
+        "hashes": {"sha256": ""},
+    },
+    {
+        "v": "v2",
+        "key": {"k": "example-key-material"},
+        "iv": "example-iv",
+        "hashes": {},
+    },
+]
 
 
 def _encrypted_room_client(upload_result, encryption=None):
@@ -583,6 +638,23 @@ async def test_send_image_encrypted_room_missing_encryption_info_fails_closed():
 
     client.room_send.assert_not_awaited()
     assert client.upload.await_args.kwargs["encrypt"] is True
+
+
+@pytest.mark.parametrize("incomplete_info", _INCOMPLETE_ENCRYPTION_INFO)
+async def test_send_image_encrypted_room_refuses_incomplete_decryption_metadata(
+    incomplete_info,
+):
+    """
+    Metadata that is missing any field a client needs to decrypt must not be
+    sent in an encrypted room as if it were usable.
+    """
+    upload_response = SimpleNamespace(content_uri="mxc://example.org/encrypted")
+    client = _encrypted_room_client(upload_response, dict(incomplete_info))
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_send.assert_not_awaited()
 
 
 async def test_send_image_unencrypted_room_keeps_plaintext_url():
@@ -738,6 +810,28 @@ async def test_send_room_image_encrypted_content_from_response_attribute():
     assert content["info"]["mimetype"] == "image/png"
 
 
+@pytest.mark.parametrize("incomplete_info", _INCOMPLETE_ENCRYPTION_INFO)
+async def test_send_room_image_refuses_incomplete_decryption_metadata(incomplete_info):
+    """
+    send_room_image refuses metadata that is present but missing fields a
+    client needs to decrypt; the send is the last line before an
+    undecryptable attachment event leaves the relay.
+    """
+    client = MagicMock()
+    client.room_send = AsyncMock(return_value=SimpleNamespace())
+    upload_response = SimpleNamespace(
+        content_uri="mxc://example.org/encrypted",
+        encryption_info=dict(incomplete_info),
+    )
+
+    with pytest.raises(ImageUploadError):
+        await send_room_image(
+            client, "!room:example.org", upload_response, "location.png"
+        )
+
+    client.room_send.assert_not_awaited()
+
+
 async def test_upload_image_encrypt_true_attaches_encryption_info():
     """
     upload_image with encrypt=True forwards the flag and attaches the returned
@@ -769,3 +863,15 @@ async def test_upload_image_default_keeps_plaintext_contract():
     assert client.upload.await_args.kwargs["encrypt"] is False
     assert result == upload_response
     assert getattr(result, "encryption_info", None) is None
+
+
+@pytest.mark.parametrize("metadata", ["not a dict", [], 42])
+async def test_send_room_image_refuses_malformed_metadata(metadata):
+    client = MagicMock()
+    client.room_send = AsyncMock()
+    response = SimpleNamespace(
+        content_uri="mxc://example.org/ciphertext", encryption_info=metadata
+    )
+    with pytest.raises(ImageUploadError):
+        await send_room_image(client, "!room:example.org", response)
+    client.room_send.assert_not_awaited()

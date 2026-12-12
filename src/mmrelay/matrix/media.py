@@ -1,3 +1,5 @@
+import base64
+import binascii
 import io
 import os
 from types import SimpleNamespace
@@ -143,6 +145,47 @@ def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
     return encrypted
 
 
+def _is_complete_encryption_info(encryption_info: Any) -> bool:
+    """
+    Return whether decryption metadata carries every field a client needs to
+    decrypt the attachment: the schema version, session key, initialization
+    vector, and integrity hashes as emitted for encrypted uploads. A merely
+    nonempty dict can be missing any of these and would produce an event no
+    client can decrypt.
+    """
+    if not isinstance(encryption_info, dict):
+        return False
+    key = encryption_info.get("key")
+    hashes = encryption_info.get("hashes")
+
+    def has_decoded_length(value: Any, length: int, *, urlsafe: bool = False) -> bool:
+        if not isinstance(value, str) or not value:
+            return False
+        try:
+            decoded = base64.b64decode(
+                value + "=" * (-len(value) % 4),
+                altchars=b"-_" if urlsafe else None,
+                validate=True,
+            )
+        except (ValueError, binascii.Error):
+            return False
+        return len(decoded) == length
+
+    return (
+        encryption_info.get("v") == "v2"
+        and isinstance(key, dict)
+        and key.get("kty") == "oct"
+        and key.get("alg") == "A256CTR"
+        and key.get("ext") is True
+        and isinstance(key.get("key_ops"), list)
+        and "decrypt" in key["key_ops"]
+        and has_decoded_length(key.get("k"), 32, urlsafe=True)
+        and has_decoded_length(encryption_info.get("iv"), 16)
+        and isinstance(hashes, dict)
+        and has_decoded_length(hashes.get("sha256"), 32)
+    )
+
+
 async def send_room_image(
     client: AsyncClient,
     room_id: str,
@@ -156,7 +199,7 @@ async def send_room_image(
 
     If `upload_response` exposes a `content_uri`, sends an `m.image` message referencing that URI and using `filename` as the body. If `content_uri` is missing, logs an error and raises ImageUploadError.
 
-    When encryption metadata is supplied (via `encryption_info` or the upload response's `encryption_info` attribute), the event carries the metadata in a `file` object as required for encrypted rooms and omits the top-level `url`.
+    When encryption metadata is supplied (via `encryption_info` or the upload response's `encryption_info` attribute), the event carries the metadata in a `file` object as required for encrypted rooms and omits the top-level `url`. Metadata that is present but missing fields a client needs to decrypt is refused instead of sent.
 
     Parameters:
         client (AsyncClient): Matrix client used to send the message.
@@ -171,10 +214,18 @@ async def send_room_image(
     """
     if encryption_info is None:
         encryption_info = getattr(upload_response, "encryption_info", None)
-    if not isinstance(encryption_info, dict) or not encryption_info:
-        encryption_info = None
+    if encryption_info is not None and not _is_complete_encryption_info(
+        encryption_info
+    ):
+        facade.logger.error(
+            "Refusing to send image to %s with incomplete decryption metadata",
+            room_id,
+        )
+        raise ImageUploadError(
+            SimpleNamespace(message="Incomplete image decryption metadata")
+        )
     content_uri = getattr(upload_response, "content_uri", None)
-    if content_uri:
+    if isinstance(content_uri, str) and content_uri:
         if encryption_info:
             mimetype = getattr(upload_response, "image_mimetype", None)
             if not isinstance(mimetype, str) or not mimetype:
@@ -253,12 +304,12 @@ async def send_image(
         if (
             not isinstance(content_uri, str)
             or not content_uri
-            or not isinstance(encryption_info, dict)
-            or not encryption_info
+            or not _is_complete_encryption_info(encryption_info)
         ):
             facade.logger.error(
                 "Encrypted upload for room %s did not produce ciphertext and "
-                "decryption metadata; refusing to send a plaintext attachment",
+                "complete decryption metadata; refusing to send a plaintext "
+                "attachment",
                 room_id,
             )
             raise ImageUploadError(response)
