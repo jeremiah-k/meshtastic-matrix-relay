@@ -10,7 +10,6 @@ from typing import Final
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY
 
 __all__ = [
-    "CONNECTION_ERROR_KEYWORDS",
     "CONNECTION_RETRY_SLEEP_SEC",
     "DEFAULT_MESSAGE_DELAY",
     "MAX_QUEUE_SIZE",
@@ -49,20 +48,3 @@ CONNECTION_RETRY_SLEEP_SEC: Final[float] = 1.0
 
 # Queue executor
 QUEUE_EXECUTOR_MAX_WORKERS: Final[int] = 1
-
-# Connection error keywords for detection
-# Note: Keywords are lowercase; normalize error messages with .lower() before checking
-CONNECTION_ERROR_KEYWORDS: Final[frozenset[str]] = frozenset(
-    {
-        "connection",
-        "disconnected",
-        "not connected",
-        "timeout",
-        "refused",
-        "reset",
-        "broken",
-        "closed",
-        "unreachable",
-        "network",
-    }
-)

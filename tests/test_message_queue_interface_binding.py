@@ -641,6 +641,134 @@ class TestRetryBudgetsAndOutcomeStates(unittest.TestCase):
             await queue._process_queue()
         queue._running = True
 
+    def test_replacement_after_preparation_transmits_once_on_live_interface(
+        self,
+    ) -> None:
+        """
+        Replacing the live interface between send preparation and executor
+        admission invalidates the prepared callable: the live replacement
+        transmits exactly once and the retired interface sends nothing.
+        """
+        client_b = FakeMeshtasticInterface("radio-b")
+
+        def swap_client_after_preparation() -> asyncio.AbstractEventLoop:
+            meshtastic_utils.meshtastic_client = client_b
+            return self.loop
+
+        self.assertTrue(
+            self.queue.enqueue(
+                self.client_a.sendText,
+                text="prepared once",
+                channelIndex=TEST_CHANNEL_INDEX,
+                description="Message from @alice:matrix.example.org",
+            )
+        )
+
+        with patch(
+            "mmrelay.message_queue.asyncio.get_running_loop",
+            swap_client_after_preparation,
+        ):
+            self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(self.client_a.sent_text, [])
+        self.assertEqual(len(client_b.sent_text), 1)
+        self.assertEqual(client_b.sent_text[0]["text"], "prepared once")
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+        self.assertEqual(self.queue._dropped_messages, 0)
+
+    def test_replacement_before_execution_transmits_once_on_admitted_interface(
+        self,
+    ) -> None:
+        """
+        Replacing the live interface after executor admission but before the
+        callable runs cannot rebind the admitted send: the admitted interface
+        transmits exactly once.
+        """
+        client_b = FakeMeshtasticInterface("radio-b")
+        harness_run_in_executor = self.loop.run_in_executor
+
+        def swap_client_before_execution(
+            executor: Executor | None, func: Callable[..., Any], *args: Any
+        ) -> asyncio.Future[Any]:
+            meshtastic_utils.meshtastic_client = client_b
+            return harness_run_in_executor(executor, func, *args)
+
+        self.assertTrue(
+            self.queue.enqueue(
+                self.client_a.sendText,
+                text="admitted once",
+                channelIndex=TEST_CHANNEL_INDEX,
+                description="Message from @bob:matrix.example.org",
+            )
+        )
+
+        self.loop.run_in_executor = swap_client_before_execution
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(len(self.client_a.sent_text), 1)
+        self.assertEqual(self.client_a.sent_text[0]["text"], "admitted once")
+        self.assertEqual(client_b.sent_text, [])
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+        self.assertEqual(self.queue._dropped_messages, 0)
+
+    def test_replacement_after_admission_failure_is_not_replayed_on_replacement(
+        self,
+    ) -> None:
+        """
+        A recognized send that transmitted on the prepared interface and then
+        raised is an unknown outcome: the replacement interface never replays
+        it, and the follower still transmits.
+        """
+        client_b = FakeMeshtasticInterface("radio-b")
+        original_send_text = self.client_a.sendText
+
+        def send_then_lose(text: str, channelIndex: int = 0, **kwargs: Any) -> dict:
+            original_send_text(text, channelIndex=channelIndex, **kwargs)
+            raise ConnectionError("ack lost after transmission")
+
+        self.assertTrue(
+            self.queue.enqueue(
+                self.client_a.sendText,
+                text="sent on a",
+                channelIndex=TEST_CHANNEL_INDEX,
+                description="Message from @carol:matrix.example.org",
+            )
+        )
+        # Admission resolves sendText from the live instance at preparation,
+        # so the override installed here is what executes.
+        self.client_a.sendText = send_then_lose
+
+        harness_run_in_executor = self.loop.run_in_executor
+
+        def swap_client_after_execution(
+            executor: Executor | None, func: Callable[..., Any], *args: Any
+        ) -> asyncio.Future[Any]:
+            future = harness_run_in_executor(executor, func, *args)
+            meshtastic_utils.meshtastic_client = client_b
+            return future
+
+        follower_sends: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            follower_sends.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="after lost ack", description="follower send"
+            )
+        )
+
+        self.loop.run_in_executor = swap_client_after_execution
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(len(self.client_a.sent_text), 1)
+        self.assertEqual(self.client_a.sent_text[0]["text"], "sent on a")
+        self.assertEqual(client_b.sent_text, [])
+        self.assertEqual(follower_sends, ["after lost ack"])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+        self.assertEqual(self.queue.get_queue_size(), 0)
+
 
 if __name__ == "__main__":
     unittest.main()
