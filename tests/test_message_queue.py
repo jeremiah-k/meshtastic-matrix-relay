@@ -1045,17 +1045,240 @@ class TestRetryBudgetsAndOutcomeStates(unittest.TestCase):
             await queue._process_queue()
         queue._running = True
 
+    def test_connection_error_after_side_effect_is_not_replayed(self) -> None:
+        """
+        A callable that recorded its send and then raised a connection-class
+        error is never replayed: the outcome is unknown, not retriable.
+        """
+        observed: list[str] = []
+
+        def sent_then_failed(**kwargs: Any) -> dict[str, Any]:
+            observed.append(kwargs["text"])
+            raise ConnectionError("lost after submission")
+
+        self.assertTrue(
+            self.queue.enqueue(sent_then_failed, text="marker", description="ambiguous")
+        )
+        self.loop.run_until_complete(self._drain())
+        self.assertEqual(observed, ["marker"])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+        self.assertEqual(self.queue._dropped_messages, 0)
+
+    def test_generic_exception_after_execution_is_counted_once_not_replayed(
+        self,
+    ) -> None:
+        """
+        A generic exception raised after the callable ran is an unknown
+        outcome: counted once in the status, reported once, never replayed,
+        and distinct from a positive drop.
+        """
+        invocations: list[str] = []
+
+        def plugin_send(**kwargs: Any) -> dict[str, Any]:
+            invocations.append(kwargs["text"])
+            raise RuntimeError("plugin exploded after enqueue")
+
+        follower_sends: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            follower_sends.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(
+                plugin_send, text="one-shot", description="opaque plugin send"
+            )
+        )
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="after unknown", description="follower send"
+            )
+        )
+
+        with self.assertLogs("MessageQueue", level="ERROR") as captured:
+            self.loop.run_until_complete(self._drain())
+
+        unknown_records = [
+            record
+            for record in captured.records
+            if "outcome unknown" in record.getMessage()
+        ]
+        self.assertEqual(invocations, ["one-shot"])
+        self.assertEqual(follower_sends, ["after unknown"])
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+        self.assertEqual(self.queue._dropped_messages, 0)
+        self.assertEqual(self.queue.get_status()["unknown_outcomes"], 1)
+        self.assertEqual(len(unknown_records), 1)
+        # The report keeps the traceback so the unknown failure is diagnosable.
+        self.assertIsNotNone(unknown_records[0].exc_info)
+
+    def test_idempotent_opt_in_retries_connection_failures_within_budget(
+        self,
+    ) -> None:
+        """
+        A callable that explicitly guarantees idempotence keeps bounded
+        connection-class replay: it re-runs until the send succeeds or the
+        budget drops it, and followers still transmit.
+        """
+        invocations: list[str] = []
+
+        def flaky_idempotent(**kwargs: Any) -> dict[str, Any]:
+            invocations.append(kwargs["text"])
+            if len(invocations) < 3:
+                raise ConnectionError("link dropped mid-ack")
+            return {"id": 1}
+
+        flaky_idempotent.mmrelay_idempotent = True
+
+        follower_sends: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            follower_sends.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(
+                flaky_idempotent,
+                text="replay-safe",
+                description="idempotent plugin send",
+            )
+        )
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="after idempotent", description="follower send"
+            )
+        )
+
+        with patch.object(message_queue_module, "MAX_SEND_ATTEMPTS", 3):
+            self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(invocations, ["replay-safe"] * 3)
+        self.assertEqual(follower_sends, ["after idempotent"])
+        self.assertEqual(self.queue._dropped_messages, 0)
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+        self.assertEqual(self.queue.get_queue_size(), 0)
+
+    def test_idempotent_opt_in_does_not_replay_non_connection_failures(
+        self,
+    ) -> None:
+        """
+        The idempotence contract covers transient connection-class failures
+        only: a deterministic failure from an opted-in callable is an unknown
+        outcome and is never replayed.
+        """
+        invocations: list[str] = []
+
+        def idempotent_but_broken(**kwargs: Any) -> dict[str, Any]:
+            invocations.append(kwargs["text"])
+            raise ValueError("bad payload shape")
+
+        idempotent_but_broken.mmrelay_idempotent = True
+
+        self.assertTrue(
+            self.queue.enqueue(
+                idempotent_but_broken,
+                text="no-replay",
+                description="broken idempotent send",
+            )
+        )
+
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(invocations, ["no-replay"])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+        self.assertEqual(self.queue._dropped_messages, 0)
+
+    def test_preparation_failure_drops_and_progresses_without_requeue(self) -> None:
+        """
+        A non-connection failure raised before the send reaches the executor
+        is deterministic: the item is dropped with its traceback instead of
+        holding the queue head, and the follower transmits.
+        """
+        original_prepare = self.queue._prepare_send
+        failed_prepares = {"count": 0}
+
+        def failing_prepare(message: Any) -> Any:
+            if message.description == "malformed send":
+                failed_prepares["count"] += 1
+                raise TypeError("malformed queued message")
+            return original_prepare(message)
+
+        self.queue._prepare_send = failing_prepare
+
+        follower_sends: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            follower_sends.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="doomed head", description="malformed send"
+            )
+        )
+        self.assertTrue(
+            self.queue.enqueue(
+                succeeds, text="after malformed", description="follower send"
+            )
+        )
+
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(failed_prepares["count"], 1)
+        self.assertEqual(follower_sends, ["after malformed"])
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+
+    def test_pre_submission_connection_failure_is_requeued_and_retried(self) -> None:
+        """
+        A connection-class failure raised before the send reaches the
+        executor requeues without consuming the retry budget and transmits
+        once the failure clears.
+        """
+        original_prepare = self.queue._prepare_send
+        failed_prepares = {"count": 0}
+
+        def flaky_prepare(message: Any) -> Any:
+            if message.description == "flaky prep" and failed_prepares["count"] == 0:
+                failed_prepares["count"] += 1
+                raise ConnectionError("interface vanished before send")
+            return original_prepare(message)
+
+        self.queue._prepare_send = flaky_prepare
+
+        sent: list[str] = []
+
+        def succeeds(**kwargs: Any) -> dict[str, Any]:
+            sent.append(kwargs["text"])
+            return {"id": 1}
+
+        self.assertTrue(
+            self.queue.enqueue(succeeds, text="retried once", description="flaky prep")
+        )
+
+        self.loop.run_until_complete(self._drain())
+
+        self.assertEqual(failed_prepares["count"], 1)
+        self.assertEqual(sent, ["retried once"])
+        self.assertEqual(self.queue.get_queue_size(), 0)
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+
     def test_connection_failures_are_bounded_then_drop_unblocks_queue(self) -> None:
         """
-        A send that fails with a connection error on every attempt is dropped
-        after the retry budget instead of requeueing forever, and messages
-        behind it still transmit.
+        An idempotent-opted-in send that fails with a connection error on
+        every attempt is dropped after the retry budget instead of requeueing
+        forever, and messages behind it still transmit.
         """
         attempts = {"count": 0}
 
         def always_fails(**_kwargs: Any) -> dict[str, Any]:
             attempts["count"] += 1
             raise ConnectionError("radio reset by teardown")
+
+        # Bounded replay of an executed send requires the documented
+        # idempotence opt-in.
+        always_fails.mmrelay_idempotent = True
 
         completed: list[str] = []
 
@@ -1083,13 +1306,18 @@ class TestRetryBudgetsAndOutcomeStates(unittest.TestCase):
     def test_readiness_waits_do_not_consume_the_retry_budget(self) -> None:
         """
         Polls that find the connection not ready never count as failed send
-        attempts; only executed-and-failed sends consume the budget.
+        attempts; only executed-and-failed idempotent-opted-in sends consume
+        the budget.
         """
         attempts = {"count": 0}
 
         def always_fails(**_kwargs: Any) -> dict[str, Any]:
             attempts["count"] += 1
             raise TimeoutError("radio write timed out")
+
+        # The budget is consumed by executed sends only under the documented
+        # idempotence opt-in.
+        always_fails.mmrelay_idempotent = True
 
         gate_results = [True, False, False, False, True, True, True, True]
 
@@ -1307,6 +1535,88 @@ class TestRetryBudgetsAndOutcomeStates(unittest.TestCase):
             )
 
         self.loop.run_until_complete(run_test())
+
+    def test_truthy_non_boolean_replay_opt_in_is_not_authorized(self):
+        calls = []
+
+        def fail():
+            calls.append(1)
+            raise ConnectionError("possibly written")
+
+        fail.mmrelay_idempotent = "false"
+        self.queue.enqueue(fail)
+        self.loop.run_until_complete(self._drain())
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+
+    def test_unreadable_replay_opt_in_does_not_block_follower(self):
+        calls = []
+
+        class FailingSend:
+            @property
+            def mmrelay_idempotent(self):
+                raise RuntimeError("unreadable metadata")
+
+            def __call__(self):
+                calls.append("first")
+                raise ConnectionError("possibly written")
+
+        self.queue.enqueue(FailingSend())
+        self.queue.enqueue(lambda: calls.append("second"))
+        self.loop.run_until_complete(self._drain())
+        self.assertEqual(calls, ["first", "second"])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
+
+    def test_completed_send_with_unreadable_id_is_not_replayed(self):
+        calls = []
+
+        class Result:
+            @property
+            def id(self):
+                raise OSError("bad result property")
+
+        def succeeds():
+            calls.append(1)
+            return Result()
+
+        succeeds.mmrelay_idempotent = True
+        self.queue.enqueue(succeeds, mapping_info={"matrix_event_id": "$event"})
+        self.loop.run_until_complete(self._drain())
+        self.assertEqual(calls, [1])
+        self.assertEqual(self.queue._unknown_outcomes, 0)
+        self.assertEqual(self.queue._dropped_messages, 0)
+
+    def test_unknown_outcome_paces_next_send_without_recording_success(self):
+        clock = 100.0
+        observed = []
+        self.queue._message_delay = 5.0
+
+        def fail():
+            observed.append(clock)
+            raise ConnectionError("possibly written")
+
+        def succeed():
+            self.assertEqual(self.queue._last_send_mono, 0.0)
+            observed.append(clock)
+            return {"id": 1}
+
+        async def sleep(seconds):
+            nonlocal clock
+            clock += seconds
+            if len(observed) == 2:
+                self.queue._running = False
+
+        with (
+            patch.object(
+                message_queue_module.time, "monotonic", side_effect=lambda: clock
+            ),
+            patch.object(message_queue_module.asyncio, "sleep", side_effect=sleep),
+        ):
+            self.queue.enqueue(fail)
+            self.queue.enqueue(succeed)
+            self.loop.run_until_complete(self.queue._process_queue())
+        self.assertEqual(observed, [100.0, 105.0])
+        self.assertEqual(self.queue._unknown_outcomes, 1)
 
     def test_non_connection_admission_failure_drops_and_unblocks(self):
         sent = []

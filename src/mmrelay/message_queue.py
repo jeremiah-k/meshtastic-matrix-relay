@@ -22,7 +22,6 @@ from weakref import ref
 from mmrelay.constants.database import DEFAULT_MSGS_TO_KEEP
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY, RECOMMENDED_MINIMUM_DELAY
 from mmrelay.constants.queue import (
-    CONNECTION_ERROR_KEYWORDS,
     CONNECTION_RETRY_SLEEP_SEC,
     DEFAULT_MESSAGE_DELAY,
     MAX_QUEUE_SIZE,
@@ -40,9 +39,17 @@ from mmrelay.log_utils import get_logger
 logger = get_logger(name="MessageQueue")
 
 # Retry budgets: a failed or stale send may not hold the queue indefinitely.
-# MAX_SEND_ATTEMPTS counts executed sends that failed before submission;
-# readiness polls and admission refusals never consume it.
+# MAX_SEND_ATTEMPTS counts executed idempotent-opted-in sends that failed;
+# readiness polls, admission refusals and pre-submission failures never
+# consume it.
 MAX_SEND_ATTEMPTS: Final[int] = 5
+# Connection-class failures eligible for idempotent replay. Type-checked
+# only: message substrings never classify a send outcome.
+CONNECTION_ERROR_TYPES: Final[tuple[type[BaseException], ...]] = (
+    ConnectionError,
+    OSError,
+    TimeoutError,
+)
 # Generous enough to span multiple reconnect backoff cycles (the reconnect
 # backoff caps at 300s), so only genuinely stuck heads age out.
 MAX_PENDING_AGE_SEC: Final[float] = 600.0
@@ -234,8 +241,8 @@ class QueuedMessage:
     # Weak identity avoids treating a recycled id() as the original session.
     interface_ref: Optional[Callable[[], Any]] = None
     channel_identity: tuple[int, bytes, bytes] | None = None
-    # Executed sends that failed before submission; readiness polls never
-    # increment it.
+    # Executed idempotent-opted-in sends that failed; readiness polls and
+    # pre-submission failures never increment it.
     attempts: int = 0
     # Monotonic time of first enqueue; preserved across requeues so the age
     # budget reflects total time pending.
@@ -282,6 +289,7 @@ class MessageQueue:
         self._lock = threading.Lock()
         self._last_send_time = 0.0
         self._last_send_mono = 0.0
+        self._last_attempt_mono = 0.0
         self._message_delay = DEFAULT_MESSAGE_DELAY
         self._executor: Optional[ThreadPoolExecutor] = (
             None  # Dedicated ThreadPoolExecutor for this MessageQueue
@@ -289,6 +297,9 @@ class MessageQueue:
         self._in_flight = False
         self._has_current = False
         self._dropped_messages = 0
+        # Terminal non-replay failures after execution began. Excludes
+        # known-unsent failures and the idempotent retry policy.
+        self._unknown_outcomes = 0
         self._last_queue_full_log_time: float | None = None
         self._stop_failed = False
         self._stop_logged = False
@@ -637,6 +648,13 @@ class MessageQueue:
         admission. Any other callable (plugin-supplied sends) is stored
         verbatim and executed as given.
 
+        A legacy callable may declare ``mmrelay_idempotent = True`` to opt
+        into bounded replay: only such a callable is requeued after a
+        connection-class failure surfaced once execution had begun, on the
+        caller's guarantee that replaying cannot duplicate a side effect.
+        Every other executed send whose outcome is unknown is counted and
+        reported once, never replayed.
+
         Parameters:
             description: Human-readable description used for logging.
             mapping_info: Optional metadata to correlate the sent message with an external event (e.g., Matrix IDs); stored after a successful send.
@@ -915,6 +933,7 @@ class MessageQueue:
                 - time_since_last_send (float or None): Seconds elapsed since the last send, or `None` if no send has occurred.
                 - in_flight (bool): `True` when a message is currently being sent, `False` otherwise.
                 - dropped_messages (int): Number of messages dropped: queue full, waiting refused on an event-loop thread, or the queue stopped/restarted while a producer waited for space.
+                - unknown_outcomes (int): Terminal non-replay failures after execution began; excludes known-unsent failures and failures handled by the idempotent retry policy.
                 - default_msgs_to_keep (int): Default retention count for persisted message mappings.
         """
         with self._lock:
@@ -934,6 +953,7 @@ class MessageQueue:
                 ),
                 "in_flight": self._in_flight,
                 "dropped_messages": getattr(self, "_dropped_messages", 0),
+                "unknown_outcomes": getattr(self, "_unknown_outcomes", 0),
                 "default_msgs_to_keep": DEFAULT_MSGS_TO_KEEP,
             }
 
@@ -1037,6 +1057,59 @@ class MessageQueue:
             if radio_send:
                 mesh.meshtastic_lock.release()
 
+    @staticmethod
+    def _allows_idempotent_replay(message: QueuedMessage) -> bool:
+        """
+        Check the documented opt-in that permits replaying an executed send.
+
+        A legacy plugin callable may declare ``mmrelay_idempotent = True`` to
+        guarantee that replaying a failed attempt cannot duplicate a side
+        effect; such callables alone consume the per-item retry budget once
+        execution has begun. Description-based core sends never opt in.
+        """
+        if message.operation is not None:
+            return False
+        send_function = message.send_function
+        try:
+            return getattr(send_function, "mmrelay_idempotent", False) is True
+        except Exception:
+            logger.exception("Unable to read replay opt-in; refusing replay")
+            return False
+
+    @staticmethod
+    def _sdk_failed_before_write(message: QueuedMessage, error: Exception) -> bool:
+        """Recognize the pinned SDK's pre-write connection wait by provenance.
+
+        MeshInterfaceError is shared with post-write errors. Only the actual
+        send pipeline's wait_connected call proves this packet was not written;
+        never infer this from error text or a legacy callable's exception.
+        """
+        if message.operation is None:
+            return False
+        try:
+            from meshtastic.mesh_interface import MeshInterface
+            from meshtastic.mesh_interface_runtime.ports import _SendPipelinePort
+            from meshtastic.mesh_interface_runtime.send_pipeline import SendPipeline
+
+            if not isinstance(
+                error, (MeshInterface.MeshInterfaceError, *CONNECTION_ERROR_TYPES)
+            ):
+                return False
+            wait_path = (
+                SendPipeline._send_packet.__code__,
+                _SendPipelinePort.wait_connected.__code__,
+                MeshInterface._wait_connected.__code__,
+            )
+        except (ImportError, AttributeError, TypeError):
+            # An unsupported SDK or a missing seam is not proof of no write.
+            return False
+        codes = []
+        traceback = error.__traceback__
+        while traceback is not None:
+            codes.append(traceback.tb_frame.f_code)
+            traceback = traceback.tb_next
+        return any(tuple(codes[i : i + 3]) == wait_path for i in range(len(codes) - 2))
+
     def _prepare_send(
         self, message: QueuedMessage
     ) -> Callable[[], Any] | PreparedRadioSend | SendPreparation:
@@ -1090,7 +1163,7 @@ class MessageQueue:
         """
         Process queued messages and send them while respecting connection state and the configured inter-message delay.
 
-        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Core sends resolve their owning interface at admission and revalidate the intended channel when interface ownership changed since enqueue. A send is retried only when it is known to have failed before submission; connection-class failures consume a per-item retry budget and stale pending messages age out, so a failed item cannot hold the queue indefinitely. Uncertain outcomes (in-flight cancellation, non-connection errors, None results) are terminal states and never retried automatically. Cancellation may drop an in-flight message.
+        Runs until the queue is stopped or the task is cancelled. On a successful send, updates the queue's last-send timestamps; if a message includes mapping information and the send result exposes an `id`, persists that mapping. Maintains FIFO ordering, requeues messages on transient connection-related failures for later retry, and preserves rate-limiting checks between sends. Core sends resolve their owning interface at admission and revalidate the intended channel when interface ownership changed since enqueue. A send is retried only when a connection-class failure shows it was never submitted; any other pre-submission failure drops the item like a send error, and stale pending messages age out, so a failed item cannot hold the queue indefinitely. An exception that surfaces after the callable began running is an unknown outcome: counted, reported once with its traceback, and never replayed unless the legacy callable opted into idempotent replay, in which case connection-class failures consume a per-item retry budget. Uncertain outcomes (in-flight cancellation, None results) are terminal states and never retried automatically. Cancellation may drop an in-flight message.
         """
         logger.debug("Message queue processor started")
         current_message = None
@@ -1144,8 +1217,9 @@ class MessageQueue:
                 logger.debug("Connection check passed - ready to send")
 
                 # Check if we need to wait for message delay (only if we've sent before)
-                if self._last_send_mono > 0:
-                    time_since_last = time.monotonic() - self._last_send_mono
+                last_paced = max(self._last_send_mono, self._last_attempt_mono)
+                if last_paced > 0:
+                    time_since_last = time.monotonic() - last_paced
                     if time_since_last < self._message_delay:
                         wait_time = self._message_delay - time_since_last
                         logger.debug(
@@ -1259,9 +1333,11 @@ class MessageQueue:
                         submitted_to_executor = True
                         result = await send_future
 
-                        # Update last send time
-                        self._last_send_time = time.time()
-                        self._last_send_mono = time.monotonic()
+                        # None is terminal but does not establish success.
+                        self._last_attempt_mono = time.monotonic()
+                        if result is not None:
+                            self._last_send_time = time.time()
+                            self._last_send_mono = self._last_attempt_mono
 
                         try:
                             if result is None:
@@ -1276,11 +1352,11 @@ class MessageQueue:
                                 # Handle message mapping if provided
                                 if current_message.mapping_info:
                                     # Robust ID extraction with detailed logging
-                                    msg_id = None
-                                    if hasattr(result, "id"):
-                                        msg_id = result.id
-                                    elif isinstance(result, dict) and "id" in result:
-                                        msg_id = result["id"]
+                                    msg_id = (
+                                        result.get("id")
+                                        if isinstance(result, dict)
+                                        else getattr(result, "id", None)
+                                    )
 
                                     if msg_id is not None:
                                         # Create normalized result object for mapping handler
@@ -1315,42 +1391,74 @@ class MessageQueue:
                         self._in_flight = False
                         await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
                         continue
-                    # Check if this is a connection-related error that should trigger requeue
-                    # First check exception types, then fall back to string matching
-                    is_connection_error = isinstance(
-                        e, (ConnectionError, OSError, TimeoutError)
+                    known_unsent = (
+                        submitted_to_executor
+                        and self._sdk_failed_before_write(current_message, e)
                     )
-                    if not is_connection_error:
-                        error_msg = str(e).lower()
-                        is_connection_error = any(
-                            keyword in error_msg
-                            for keyword in CONNECTION_ERROR_KEYWORDS
+                    if submitted_to_executor and not known_unsent:
+                        self._last_attempt_mono = time.monotonic()
+                        # A worker thread picked the callable up, so the send
+                        # already began: the outcome is unknown and a replay
+                        # could duplicate a transmission. Only a legacy callable
+                        # that opts into idempotent replay is retried, and only
+                        # on typed connection-class failures; message
+                        # substrings never classify an outcome.
+                        if isinstance(
+                            e, CONNECTION_ERROR_TYPES
+                        ) and self._allows_idempotent_replay(current_message):
+                            current_message.attempts += 1
+                            if current_message.attempts >= MAX_SEND_ATTEMPTS:
+                                logger.error(
+                                    "Dropping message after %d failed send attempts: "
+                                    "%s (last error: %s)",
+                                    current_message.attempts,
+                                    current_message.description,
+                                    e,
+                                )
+                                self._dropped_messages += 1
+                            else:
+                                logger.warning(
+                                    f"Connection error sending message '{current_message.description}': {e}. "
+                                    f"Requeueing to retry later."
+                                )
+                                # Requeue the message for retry
+                                self._requeue_pending(current_message)
+                            current_message = None
+                            self._has_current = False
+                            self._in_flight = False
+                            await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
+                            continue
+                        self._unknown_outcomes += 1
+                        logger.error(
+                            "Send outcome unknown after execution began; not "
+                            "replaying: %s (%s)",
+                            current_message.description,
+                            e,
+                            exc_info=e,
                         )
-
-                    if is_connection_error:
-                        current_message.attempts += 1
-                        if current_message.attempts >= MAX_SEND_ATTEMPTS:
-                            logger.error(
-                                "Dropping message after %d failed send attempts: "
-                                "%s (last error: %s)",
-                                current_message.attempts,
-                                current_message.description,
-                                e,
-                            )
-                            self._dropped_messages += 1
-                        else:
-                            logger.warning(
-                                f"Connection error sending message '{current_message.description}': {e}. "
-                                f"Requeueing to retry later."
-                            )
-                            # Requeue the message for retry
-                            self._requeue_pending(current_message)
+                        # Fall through: the message is finished and the queue
+                        # moves on, preserving progress and ordering.
+                    elif known_unsent or isinstance(e, CONNECTION_ERROR_TYPES):
+                        # A connection-class failure before the send reached
+                        # the executor cannot have submitted anything, so
+                        # retrying is safe. The retry budget stays untouched;
+                        # the pending-age budget bounds the retries.
+                        logger.warning(
+                            "Send failed before packet submission; requeueing: %s (%s)",
+                            current_message.description,
+                            e,
+                        )
+                        self._requeue_pending(current_message)
                         current_message = None
                         self._has_current = False
                         self._in_flight = False
                         await asyncio.sleep(CONNECTION_RETRY_SLEEP_SEC)
                         continue
                     else:
+                        # A non-connection failure before submission is
+                        # deterministic: requeueing would hold the queue head,
+                        # so the item is dropped with its traceback like any
+                        # other send error.
                         self._dropped_messages += 1
                         logger.exception(
                             f"Error sending queued message '{current_message.description}'"
@@ -1365,6 +1473,7 @@ class MessageQueue:
                 logger.debug("Message queue processor cancelled")
                 if current_message:
                     if submitted_to_executor:
+                        self._last_attempt_mono = time.monotonic()
                         # An executor may still have performed the send. Never
                         # retry an ambiguous in-flight operation automatically.
                         logger.warning(
