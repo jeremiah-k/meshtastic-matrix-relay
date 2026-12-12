@@ -17,6 +17,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import s2sphere
 
 # Add src to path for imports
@@ -39,12 +40,7 @@ from mmrelay.plugins.map_plugin import (
 )
 from tests.constants import TEST_LAT_SF, TEST_LON_SF
 
-
-def _register_active_matrix_client(testcase, client):
-    """Point send_image's active-client check at this test's client."""
-    original = mmrelay.matrix_utils.matrix_client
-    mmrelay.matrix_utils.matrix_client = client
-    testcase.addCleanup(setattr, mmrelay.matrix_utils, "matrix_client", original)
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 
 class TestTextLabel(unittest.TestCase):
@@ -226,6 +222,7 @@ class TestImageUploadAndSend(unittest.TestCase):
         self.mock_image = MagicMock()
         self.mock_upload_response = MagicMock()
         self.mock_upload_response.content_uri = "mxc://example.com/test123"
+        self.mock_upload_response.encryption_info = None
 
     def tearDown(self):
         """
@@ -307,7 +304,7 @@ class TestImageUploadAndSend(unittest.TestCase):
             """
             room_id = "!test:example.com"
             self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
-            _register_active_matrix_client(self, self.mock_client)
+            mmrelay.matrix_utils.matrix_client = self.mock_client
             mock_upload_image.return_value = self.mock_upload_response
 
             await send_image(self.mock_client, room_id, self.mock_image, "test.png")
@@ -504,7 +501,7 @@ class TestMapPlugin(unittest.TestCase):
                 mock_room.room_id: SimpleNamespace(encrypted=True)
             }
             mock_connect_matrix.return_value = mock_matrix_client
-            _register_active_matrix_client(self, mock_matrix_client)
+            mmrelay.matrix_utils.matrix_client = mock_matrix_client
 
             mock_meshtastic_client = MagicMock()
             mock_meshtastic_client.nodes = {
@@ -520,9 +517,15 @@ class TestMapPlugin(unittest.TestCase):
 
             encryption_info = {
                 "v": "v2",
-                "key": {"k": "example-key", "ext": True, "kty": "oct"},
-                "iv": "example-iv",
-                "hashes": {"sha256": "example-hash"},
+                "key": {
+                    "k": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                    "ext": True,
+                    "kty": "oct",
+                    "alg": "A256CTR",
+                    "key_ops": ["encrypt", "decrypt"],
+                },
+                "iv": "AAAAAAAAAAAAAAAAAAAAAA",
+                "hashes": {"sha256": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"},
             }
             mock_upload_image.return_value = SimpleNamespace(
                 content_uri="mxc://example.com/encrypted",
