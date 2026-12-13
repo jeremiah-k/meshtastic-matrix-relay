@@ -71,7 +71,7 @@ def test_real_provider_sends_restored_session_and_plaintext_message(
             async def request(*args, **kwargs):
                 return SimpleNamespace(status=200, content_type="application/json", content_disposition=None, json=AsyncMock(return_value=responses.pop(0)))
             http = AsyncMock(side_effect=request)
-            client.client_session = SimpleNamespace(request=http, close=AsyncMock())
+            client.client_session = SimpleNamespace(request=http, close=AsyncMock(), closed=False)
             try:
                 whoami = await client.whoami()
                 assert isinstance(whoami, WhoamiResponse)

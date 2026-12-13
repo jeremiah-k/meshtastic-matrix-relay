@@ -38,7 +38,7 @@ def test_installed_sdk_restores_renews_and_sends_without_stale_headers(
             manager = OAuthSessionManager(original, store, protocol)
             client = AsyncClient(original.homeserver, config=AsyncClientConfig(encryption_enabled=False))
             request = AsyncMock(return_value=SimpleNamespace(status=401))
-            client.client_session = SimpleNamespace(request=request, close=AsyncMock())
+            client.client_session = SimpleNamespace(request=request, close=AsyncMock(), closed=False)
             info = MatrixAuthInfo(homeserver=original.homeserver, access_token=original.access_token, user_id=original.user_id, device_id=original.device_id, credentials=original.credentials(), credentials_path=str(store.path))
             with patch("mmrelay.matrix.oauth_session.OAuthSessionManager", return_value=manager):
                 restored = await _perform_matrix_login(client, info)
