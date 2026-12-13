@@ -1396,7 +1396,7 @@ requires-dist = [
     { name = "medre-adapter-matrix", specifier = "==0.3.2" },
     { name = "mindroom-nio", specifier = "==1.4.10" },
     { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.10" },
-    { name = "mtjk", specifier = "==2.7.11.post15" },
+    { name = "mtjk", specifier = "==2.7.11.post16" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.4.1" },
     { name = "nh3", specifier = "==0.3.8" },
     { name = "pillow", specifier = "==13.0.0" },
@@ -1490,7 +1490,7 @@ wheels = [
 
 [[package]]
 name = "mtjk"
-version = "2.7.11.post15"
+version = "2.7.11.post16"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1510,9 +1510,9 @@ dependencies = [
     { name = "wcwidth" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/ef/33/f2c5d0fe7f24d13d70679d1a2f5d10332676fb05bdebc69daa7638a2bd29/mtjk-2.7.11.post15.tar.gz", hash = "sha256:1daac602167a7538da70d231dd666f95694d8d66cff36eb46a890482d79f2cca", size = 1779892, upload-time = "2026-12-04T02:54:45.052Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/a5/17/da4a8008fda8dcfe02d371c13202dfde4c9c8dbfc0798dc3a51c1b39b3c3/mtjk-2.7.11.post16.tar.gz", hash = "sha256:1cec982b5baa30661fb243b0766f52f6426d18137ec1df791626f038bef48387", size = 1840129, upload-time = "2026-12-12T21:41:11.69Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/45/40/49c4bb78f23ed5cf71eefffc64be4f4c0767e3c429ffdc24e9915c3121bb/mtjk-2.7.11.post15-py3-none-any.whl", hash = "sha256:3c1f2cff451e9592fd3f749def232475f72ddf249751b8a7dc808a16979ac278", size = 1078525, upload-time = "2026-12-04T02:54:43.509Z" },
+    { url = "https://files.pythonhosted.org/packages/50/eb/0392f63ffdc4f747433876e65cca36aaf5ef824811316d55a67a3ed3d898/mtjk-2.7.11.post16-py3-none-any.whl", hash = "sha256:f59e63dce1c170339ff18ceb4ba0e53e68b8b4b9c202e86192562208f6403574", size = 1092958, upload-time = "2026-12-12T21:41:10.062Z" },
 ]
 
 [[package]]
