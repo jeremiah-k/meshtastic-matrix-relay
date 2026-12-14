@@ -11,6 +11,7 @@ The tests focus on:
 4. Validating E2EE setup completeness
 """
 
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -68,9 +69,13 @@ class E2EETestFramework:
         client.should_upload_keys = should_upload_keys
         client.keys_upload = AsyncMock()
         client.sync = AsyncMock()
-        client.room_send = AsyncMock(
-            return_value=RoomSendResponse.from_dict({"event_id": "$test_event_id"})
-        )
+
+        def send_response(room_id, *args, **kwargs):
+            response = RoomSendResponse("$test_event_id", room_id)
+            response.transport_response = SimpleNamespace(status=200)
+            return response
+
+        client.room_send = AsyncMock(side_effect=send_response)
 
         return client
 

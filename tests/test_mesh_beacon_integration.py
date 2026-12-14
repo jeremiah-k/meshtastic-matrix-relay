@@ -175,10 +175,11 @@ import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from nio import AsyncClient, AsyncClientConfig, UploadResponse
+from nio import AsyncClient, AsyncClientConfig, RoomSendResponse, UploadResponse
 from nio.crypto.attachments import decrypt_attachment
 from PIL import Image
 from meshtastic.protobuf import mesh_beacon_pb2
+import mmrelay.matrix_utils
 from mmrelay.plugins.mesh_beacon_plugin import Plugin, _BeaconRecord
 
 async def main():
@@ -198,6 +199,8 @@ async def main():
     client = AsyncClient("https://matrix.example", config=AsyncClientConfig(encryption_enabled=False))
     client.restore_login("@relay:example", "TEST", "test-token")
     client.rooms["!room:example"] = SimpleNamespace(encrypted=True)
+    client.e2ee_enabled = True
+    client.olm = object()
 
     async def run_upload() -> bytes:
         uploaded = bytearray()
@@ -209,7 +212,10 @@ async def main():
             return UploadResponse("mxc://example/qr")
 
         client._send = transport
-        client.room_send = AsyncMock(return_value=object())
+        send_response = RoomSendResponse("$qr", "!room:example")
+        send_response.transport_response = SimpleNamespace(status=200)
+        client.room_send = AsyncMock(return_value=send_response)
+        mmrelay.matrix_utils.matrix_client = client
         with patch("mmrelay.matrix_utils.connect_matrix", AsyncMock(return_value=client)):
             await plugin._send_beacon_qr("!room:example", record)
         content = client.room_send.await_args.kwargs["content"]

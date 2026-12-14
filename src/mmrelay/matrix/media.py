@@ -10,6 +10,7 @@ from nio import (
     AsyncClient,
     RoomGetStateEventError,
     RoomSendError,
+    RoomSendResponse,
     UploadError,
     UploadResponse,
 )
@@ -242,7 +243,10 @@ async def send_room_image(
 
     If `upload_response` exposes a `content_uri`, sends an `m.image` message referencing that URI and using `filename` as the body. If `content_uri` is missing, logs an error and raises ImageUploadError.
 
-    When encryption metadata is supplied (via `encryption_info` or the upload response's `encryption_info` attribute), the event carries the metadata in a `file` object as required for encrypted rooms and omits the top-level `url`. Metadata that is present but missing fields a client needs to decrypt is refused instead of sent.
+    Confirm the active room state immediately before sending. Encrypted rooms
+    require complete attachment metadata; plaintext rooms require a plaintext
+    upload. Callers uploading separately must confirm state before uploading as
+    well. Only a confirmed room-send response counts as success.
 
     Parameters:
         client (AsyncClient): Matrix client used to send the message.
@@ -253,7 +257,8 @@ async def send_room_image(
         encryption_info (dict | None): Decryption metadata produced by an encrypted upload.
 
     Raises:
-        ImageUploadError: If `upload_response` does not contain a `content_uri`.
+        ImageUploadError: If the upload is invalid, the room state does not match
+            the attachment, or delivery is not confirmed.
     """
     if encryption_info is None:
         encryption_info = getattr(upload_response, "encryption_info", None)
@@ -269,14 +274,14 @@ async def send_room_image(
         )
     content_uri = getattr(upload_response, "content_uri", None)
     if isinstance(content_uri, str) and content_uri:
-        if encryption_info:
-            if not _room_encryption_enabled(client, room_id) or (
-                getattr(client, "e2ee_enabled", False) is not True
-                or getattr(client, "olm", None) is None
-            ):
-                raise ImageUploadError(
-                    SimpleNamespace(message="Encrypted image requires working Matrix E2EE")
+        room_encrypted = await _confirmed_room_encryption(client, room_id)
+        if room_encrypted != (encryption_info is not None):
+            raise ImageUploadError(
+                SimpleNamespace(
+                    message="Attachment does not match room encryption state"
                 )
+            )
+        if encryption_info:
             mimetype = getattr(upload_response, "image_mimetype", None)
             if not isinstance(mimetype, str) or not mimetype:
                 mimetype = _image_mimetype(filename)
@@ -299,17 +304,25 @@ async def send_room_image(
             message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
             content=content,
         )
-        if isinstance(send_response, RoomSendError):
+        http_status = getattr(
+            getattr(send_response, "transport_response", None), "status", None
+        )
+        if not (
+            isinstance(send_response, RoomSendResponse)
+            and send_response.room_id == room_id
+            and isinstance(send_response.event_id, str)
+            and send_response.event_id.startswith("$")
+            and len(send_response.event_id) > 1
+            and type(http_status) is int
+            and 200 <= http_status < 300
+        ):
             facade.logger.error(
-                "Failed to send image to room %s: %s",
+                "Image delivery to room %s was not confirmed (%s)",
                 room_id,
-                getattr(send_response, "message", send_response),
+                type(send_response).__name__,
             )
             raise ImageUploadError(
-                SimpleNamespace(
-                    message=getattr(send_response, "message", "Unknown error"),
-                    status_code=getattr(send_response, "status_code", None),
-                )
+                SimpleNamespace(message="Image delivery was not confirmed")
             )
     else:
         facade.logger.error(
@@ -344,14 +357,6 @@ async def send_image(
     response = await facade.upload_image(
         client=client, image=image, filename=filename, encrypt=room_encrypted
     )
-    if await _confirmed_room_encryption(client, room_id) != room_encrypted:
-        facade.logger.error(
-            "Room %s encryption state changed during upload; refusing to send",
-            room_id,
-        )
-        raise ImageUploadError(
-            SimpleNamespace(message="Room encryption state changed during upload")
-        )
     encryption_info = getattr(response, "encryption_info", None)
     if not room_encrypted and encryption_info is not None:
         raise ImageUploadError(
