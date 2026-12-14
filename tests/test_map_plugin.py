@@ -18,8 +18,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomGetStateEventError
 import s2sphere
+from nio import RoomGetStateEventError, RoomSendResponse
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -278,6 +278,12 @@ class TestImageUploadAndSend(unittest.TestCase):
 
         async def run_test() -> None:
             room_id = "!test:example.com"
+            self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+            _confirm_plaintext(self.mock_client, room_id)
+            mmrelay.matrix_utils.matrix_client = self.mock_client
+            response = RoomSendResponse("$sent", room_id)
+            response.transport_response = SimpleNamespace(status=200)
+            self.mock_client.room_send.return_value = response
 
             await send_room_image(
                 self.mock_client, room_id, self.mock_upload_response, "test.png"
