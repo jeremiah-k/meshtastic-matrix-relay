@@ -11,7 +11,6 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
-from nio import RoomSendError
 
 from mmrelay.matrix_utils import ImageUploadError
 from mmrelay.plugins.mesh_beacon_plugin import (
@@ -1905,78 +1904,38 @@ async def test_moderation_reports_database_failure_without_durable_success(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("upload_failure", [False, True])
-async def test_encrypted_qr_preserves_attachment_metadata_and_never_sends_plain_url(
-    monkeypatch: pytest.MonkeyPatch, upload_failure: bool
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_qr_send_delegates_to_send_image(
+    monkeypatch: pytest.MonkeyPatch, encrypted: bool
 ) -> None:
-    from PIL import Image
-
     plugin = _plugin()
     record = _record()
     plugin.send_matrix_message = AsyncMock(return_value=object())
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _: "https://meshtastic.org/e/#abc"
     )
+    image = object()
     monkeypatch.setattr(
         "mmrelay.plugins.mesh_beacon_plugin._qr_image",
-        lambda _url, label=None: Image.new("RGB", (8, 8)),
+        lambda _url, label=None: image,
     )
-    client = _matrix_client(encrypted=True)
-    encryption = {
-        "v": "v2",
-        "key": {"k": "key"},
-        "iv": "iv",
-        "hashes": {"sha256": "hash"},
-    }
-    client.upload.return_value = (
-        SimpleNamespace(content_uri="mxc://example/qr"),
-        None if upload_failure else encryption,
-    )
-    plain_send = AsyncMock()
+    client = _matrix_client(encrypted=encrypted)
+    send_image = AsyncMock()
     monkeypatch.setattr(
         "mmrelay.matrix_utils.connect_matrix", AsyncMock(return_value=client)
     )
-    monkeypatch.setattr("mmrelay.matrix_utils.send_image", plain_send)
+    monkeypatch.setattr("mmrelay.matrix_utils.send_image", send_image)
 
     await plugin._send_beacon_qr("!room:example", record)
 
-    assert client.upload.await_args.kwargs["encrypt"] is True
-    plain_send.assert_not_awaited()
-    if upload_failure:
-        client.room_send.assert_not_awaited()
-        assert "!beacons url ID" in plugin.send_matrix_message.await_args.args[1]
-    else:
-        content = client.room_send.await_args.kwargs["content"]
-        assert content["file"] == {**encryption, "url": "mxc://example/qr"}
-        assert "url" not in content
-
-
-@pytest.mark.asyncio
-async def test_qr_unknown_room_encryption_refuses_upload(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
-    client = _matrix_client()
-    client.rooms.clear()
-    monkeypatch.setattr(
-        plugin, "_beacon_join_url", lambda _: "https://meshtastic.org/e/#abc"
+    send_image.assert_awaited_once_with(
+        client,
+        "!room:example",
+        image,
+        filename=f"mesh-beacon-{record.record_id}.png",
     )
-    monkeypatch.setattr(
-        "mmrelay.plugins.mesh_beacon_plugin._qr_image",
-        lambda _url, label=None: object(),
-    )
-    monkeypatch.setattr(
-        "mmrelay.matrix_utils.connect_matrix", AsyncMock(return_value=client)
-    )
-    plain_send = AsyncMock()
-    monkeypatch.setattr("mmrelay.matrix_utils.send_image", plain_send)
-
-    await plugin._send_beacon_qr("!room:example", _record())
-
     client.upload.assert_not_awaited()
-    plain_send.assert_not_awaited()
-    assert "!beacons url ID" in plugin.send_matrix_message.await_args.args[1]
+    client.room_send.assert_not_awaited()
 
 
 def test_announcement_rooms_without_any_channel_is_empty() -> None:
@@ -2091,42 +2050,3 @@ def test_join_url_ignores_zero_frequency_slot(
     assert shared.lora_config.use_preset is True
     if "offer_frequency_slot" in mesh_beacon_pb2.MeshBeacon.DESCRIPTOR.fields_by_name:
         assert shared.lora_config.channel_num == 0
-
-
-@pytest.mark.asyncio
-async def test_qr_room_send_error_falls_back_to_url_command(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    plugin = _plugin()
-    record = _record()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
-    monkeypatch.setattr(
-        plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
-    )
-    monkeypatch.setattr(
-        "mmrelay.plugins.mesh_beacon_plugin._qr_image",
-        lambda _url, label=None: MagicMock(),
-    )
-    matrix_client = _matrix_client(encrypted=True)
-    matrix_client.upload = AsyncMock(
-        return_value=(
-            SimpleNamespace(content_uri="mxc://example/qr"),
-            {"algorithm": "m.megolm.v1.aes-sha2"},
-        )
-    )
-    matrix_client.room_send = AsyncMock(
-        return_value=RoomSendError(message="rate limited", status_code="M_LIMITED")
-    )
-    monkeypatch.setattr(
-        "mmrelay.matrix_utils.connect_matrix", AsyncMock(return_value=matrix_client)
-    )
-
-    await plugin._send_beacon_qr("!room:example", record)
-
-    assert plugin.send_matrix_message.await_count == 2
-    assert (
-        "Failed to upload the QR image" in plugin.send_matrix_message.await_args.args[1]
-    )
-    plugin.logger.exception.assert_called_once_with(
-        "Failed to send Mesh Beacon QR image"
-    )
