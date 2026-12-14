@@ -47,7 +47,9 @@ class TestDatabaseStepReportsNoCacheCarried:
         # But it must not imply a cache was carried over.
         assert "no node-name cache was carried over" in result["message"]
 
-    def test_message_scopes_the_claim_to_scanned_locations(self, tmp_path: Path) -> None:
+    def test_message_scopes_the_claim_to_scanned_locations(
+        self, tmp_path: Path
+    ) -> None:
         """The message must not overstate what was actually checked.
 
         `get_db_path` honors a `database.path` or `db.path` override ahead of

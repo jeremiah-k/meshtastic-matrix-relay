@@ -317,7 +317,7 @@ write_observability_report() {
 		echo "|---|---|---|---|"
 		local i
 		for i in "${!TEST_RESULT_NAMES[@]}"; do
-			echo "| ${TEST_RESULT_NAMES[$i]} | ${TEST_RESULT_STATUS[$i]} | ${TEST_RESULT_DURATION_MS[$i]} | ${TEST_RESULT_NOTES[$i]} |"
+			echo "| ${TEST_RESULT_NAMES[${i}]} | ${TEST_RESULT_STATUS[${i}]} | ${TEST_RESULT_DURATION_MS[${i}]} | ${TEST_RESULT_NOTES[${i}]} |"
 		done
 		echo ""
 		if [[ ${CLI_REQUIRE_SUCCESS} == true ]]; then
