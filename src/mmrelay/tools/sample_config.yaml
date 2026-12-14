@@ -104,7 +104,7 @@ logging:
   #  matrix_nio: false      # Suppress matrix-nio logging
   #  bleak: true             # Enable DEBUG level for BLE
   #  meshtastic: "warning"   # Enable warning+ level for meshtastic
-  #  full_packets: false     # Log full packet details at DEBUG level (sanitized: removes keys, encrypted payloads)
+  #  full_packets: false     # Log full packet details at DEBUG level (may expose direct message text)
 
 #database:
 #  path: ~/.mmrelay/database/meshtastic.sqlite  # Default location

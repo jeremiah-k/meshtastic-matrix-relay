@@ -825,7 +825,8 @@ def test_on_meshtastic_message_direct_message_skips_relay():
     assert mock_logger is not None
     mock_relay.assert_not_called()
     mock_logger.debug.assert_any_call(
-        "Received a direct message from Long: Hello. Not relaying to Matrix."
+        "Received a direct message from %s. Not relaying to mapped Matrix rooms.",
+        "Long",
     )
 
 
@@ -845,6 +846,27 @@ def test_on_meshtastic_message_ignores_messages_for_other_nodes():
     mock_logger.debug.assert_any_call(
         "Ignoring message intended for node %s (not broadcast or relay).", 1000
     )
+
+
+@pytest.mark.parametrize("recipient", [999, 1000, BROADCAST_NUM, None])
+@pytest.mark.parametrize("full_packets", [False, True])
+def test_message_logging_respects_direct_message_privacy(recipient, full_packets):
+    config = _base_config()
+    config["logging"] = {"debug": {"full_packets": full_packets}}
+    _set_globals(config)
+    packet = _base_packet()
+    packet["to"] = recipient
+    packet["decoded"]["text"] = "private-body-marker"
+
+    with _patch_message_deps() as (logger, _relay):
+        on_meshtastic_message(packet, _make_interface(node_id=999))
+
+    assert logger is not None
+    assert ("private-body-marker" in repr(logger.method_calls)) == (
+        full_packets or recipient in (BROADCAST_NUM, None)
+    )
+    if full_packets:
+        logger.debug.assert_any_call("Full packet: %s", packet)
 
 
 def test_on_meshtastic_message_logs_when_matrix_rooms_falsy():
