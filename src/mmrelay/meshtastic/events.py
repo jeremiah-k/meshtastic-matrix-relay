@@ -736,7 +736,10 @@ def on_meshtastic_message(packet: dict[str, Any], interface: Any) -> None:
 
     # Log that we received a message (without the full packet details)
     if decoded and isinstance(decoded, dict) and decoded.get("text"):
-        facade.logger.info(f"Received Meshtastic message: {decoded.get('text')}")
+        if packet.get("to") in (None, BROADCAST_NUM):
+            facade.logger.info(f"Received Meshtastic message: {decoded.get('text')}")
+        else:
+            facade.logger.info("Received Meshtastic direct message")
     else:
         portnum = (
             decoded.get("portnum") if decoded and isinstance(decoded, dict) else None
@@ -1116,7 +1119,8 @@ def on_meshtastic_message(packet: dict[str, Any], interface: Any) -> None:
 
         if is_direct_message:
             facade.logger.debug(
-                f"Received a direct message from {longname}: {text}. Not relaying to Matrix."
+                "Received a direct message from %s. Not relaying to mapped Matrix rooms.",
+                longname,
             )
             return
         if found_matching_plugin:
