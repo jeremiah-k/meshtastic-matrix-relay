@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mmrelay"
-version = "1.5.0"
+version = "1.5.1"
 description = "Bridge between Meshtastic mesh networks and Matrix chat rooms"
 readme = "README.md"
 requires-python = ">=3.12"
