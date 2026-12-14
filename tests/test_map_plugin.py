@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from nio import RoomGetStateEventError
 import s2sphere
 
 # Add src to path for imports
@@ -39,6 +40,15 @@ from mmrelay.plugins.map_plugin import (
     precision_bits_to_meters,
 )
 from tests.constants import TEST_LAT_SF, TEST_LON_SF
+
+
+def _confirm_plaintext(client, room_id):
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.room_get_state_event = AsyncMock(return_value=response)
+
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
@@ -304,6 +314,7 @@ class TestImageUploadAndSend(unittest.TestCase):
             """
             room_id = "!test:example.com"
             self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+            _confirm_plaintext(self.mock_client, room_id)
             mmrelay.matrix_utils.matrix_client = self.mock_client
             mock_upload_image.return_value = self.mock_upload_response
 
@@ -500,6 +511,8 @@ class TestMapPlugin(unittest.TestCase):
             mock_matrix_client.rooms = {
                 mock_room.room_id: SimpleNamespace(encrypted=True)
             }
+            mock_matrix_client.e2ee_enabled = True
+            mock_matrix_client.olm = object()
             mock_connect_matrix.return_value = mock_matrix_client
             mmrelay.matrix_utils.matrix_client = mock_matrix_client
 
