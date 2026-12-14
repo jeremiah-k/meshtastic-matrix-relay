@@ -876,7 +876,7 @@ wait_for_claim_rejection() {
 		if [[ -f ${log_file} ]] &&
 			tail -c +$((start_byte + 1)) "${log_file}" |
 			grep -F -e "${warning_prefix}" -e "Dropped repeated ${reason} MEDRE relay claim " |
-				grep -F -- "event '${event_id}'" >/dev/null; then
+			grep -F -- "event '${event_id}'" >/dev/null; then
 			return 0
 		fi
 		if [[ -n ${MMRELAY_PID_A} ]] && ! kill -0 "${MMRELAY_PID_A}" >/dev/null 2>&1; then
