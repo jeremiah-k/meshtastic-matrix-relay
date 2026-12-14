@@ -5,7 +5,14 @@ import os
 from types import SimpleNamespace
 from typing import Any, cast
 
-from nio import AsyncClient, RoomSendError, UploadError, UploadResponse
+from aiohttp import ClientError
+from nio import (
+    AsyncClient,
+    RoomGetStateEventError,
+    RoomSendError,
+    UploadError,
+    UploadResponse,
+)
 from PIL import Image
 
 import mmrelay.matrix_utils as facade
@@ -17,6 +24,8 @@ __all__ = [
     "send_room_image",
     "send_image",
 ]
+
+_MEDIA_COMM_EXCEPTIONS = (*facade.NIO_COMM_EXCEPTIONS, ClientError)
 
 
 class ImageUploadError(RuntimeError):
@@ -145,6 +154,40 @@ def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
     return encrypted
 
 
+async def _confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
+    """Confirm plaintext on the server before allowing an unencrypted upload.
+
+    A newly joined room can be visible before its encryption event is applied.
+    Do not wait for a sync here: image commands may run inside a sync callback.
+    """
+    encrypted = _room_encryption_enabled(client, room_id)
+    if not encrypted:
+        try:
+            state = await client.room_get_state_event(room_id, "m.room.encryption")
+        except _MEDIA_COMM_EXCEPTIONS as exc:
+            raise ImageUploadError(
+                SimpleNamespace(message="Cannot confirm room encryption state")
+            ) from exc
+        encrypted = _room_encryption_enabled(client, room_id)
+        if not encrypted and not (
+            isinstance(state, RoomGetStateEventError)
+            and state.room_id == room_id
+            and state.status_code == "M_NOT_FOUND"
+            and getattr(state, "http_status", None) == 404
+        ):
+            raise ImageUploadError(
+                SimpleNamespace(message="Cannot confirm plaintext room state")
+            )
+    if encrypted and (
+        getattr(client, "e2ee_enabled", False) is not True
+        or getattr(client, "olm", None) is None
+    ):
+        raise ImageUploadError(
+            SimpleNamespace(message="Encrypted image requires working Matrix E2EE")
+        )
+    return encrypted
+
+
 def _is_complete_encryption_info(encryption_info: Any) -> bool:
     """
     Return whether decryption metadata carries every field a client needs to
@@ -227,6 +270,13 @@ async def send_room_image(
     content_uri = getattr(upload_response, "content_uri", None)
     if isinstance(content_uri, str) and content_uri:
         if encryption_info:
+            if not _room_encryption_enabled(client, room_id) or (
+                getattr(client, "e2ee_enabled", False) is not True
+                or getattr(client, "olm", None) is None
+            ):
+                raise ImageUploadError(
+                    SimpleNamespace(message="Encrypted image requires working Matrix E2EE")
+                )
             mimetype = getattr(upload_response, "image_mimetype", None)
             if not isinstance(mimetype, str) or not mimetype:
                 mimetype = _image_mimetype(filename)
@@ -278,7 +328,11 @@ async def send_image(
     """
     Upload a Pillow Image to the Matrix content repository and send it to a room.
 
-    Uploads the provided PIL Image, stores it in the client's content repository, and sends it to the specified room as an `m.image` message using the given filename. The room's encryption state is resolved before uploading and re-read from the active client after the upload completes: encrypted rooms receive encrypted attachments whose decryption metadata rides in the event's `file` object, a room whose encryption state cannot be determined refuses the send without uploading anything, and a superseded client or a moved room state between lookup and send refuses the send as well.
+    Confirm room encryption before upload and again before sending. A local
+    false flag alone does not authorize plaintext: the server must confirm that
+    the encryption event is absent. Encrypted rooms require working E2EE and
+    complete attachment metadata. Refuse unknown state, superseded clients,
+    and state changes during upload.
 
     Parameters:
         reply_to_event_id (str | None): Optional event ID to reply to.
@@ -286,11 +340,11 @@ async def send_image(
     Raises:
         ImageUploadError: If the room's encryption state is unavailable, or the upload or send operation fails.
     """
-    room_encrypted = _room_encryption_enabled(client, room_id)
+    room_encrypted = await _confirmed_room_encryption(client, room_id)
     response = await facade.upload_image(
         client=client, image=image, filename=filename, encrypt=room_encrypted
     )
-    if _room_encryption_enabled(client, room_id) != room_encrypted:
+    if await _confirmed_room_encryption(client, room_id) != room_encrypted:
         facade.logger.error(
             "Room %s encryption state changed during upload; refusing to send",
             room_id,
@@ -299,6 +353,12 @@ async def send_image(
             SimpleNamespace(message="Room encryption state changed during upload")
         )
     encryption_info = getattr(response, "encryption_info", None)
+    if not room_encrypted and encryption_info is not None:
+        raise ImageUploadError(
+            SimpleNamespace(
+                message="Unexpected encryption metadata for plaintext upload"
+            )
+        )
     if room_encrypted:
         content_uri = getattr(response, "content_uri", None)
         if (

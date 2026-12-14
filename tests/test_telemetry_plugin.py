@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from nio import RoomGetStateEventError
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -26,6 +27,15 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 import mmrelay.matrix_utils
 from mmrelay.constants.formats import TEXT_MESSAGE_APP
 from mmrelay.plugins.telemetry_plugin import Plugin
+
+
+def _confirm_plaintext(client, room_id):
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.room_get_state_event = AsyncMock(return_value=response)
+
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
@@ -552,6 +562,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             mock_matrix_client.rooms = {
                 "!test:matrix.org": SimpleNamespace(encrypted=False)
             }
+            _confirm_plaintext(mock_matrix_client, "!test:matrix.org")
             mock_connect.return_value = mock_matrix_client
             mmrelay.matrix_utils.matrix_client = mock_matrix_client
             mock_upload.return_value = {"content_uri": "mxc://example.com/image"}
@@ -632,6 +643,8 @@ class TestTelemetryPlugin(unittest.TestCase):
             mock_matrix_client.rooms = {
                 "!test:matrix.org": SimpleNamespace(encrypted=True)
             }
+            mock_matrix_client.e2ee_enabled = True
+            mock_matrix_client.olm = object()
             mock_connect.return_value = mock_matrix_client
             mmrelay.matrix_utils.matrix_client = mock_matrix_client
 
@@ -696,6 +709,9 @@ class TestTelemetryPlugin(unittest.TestCase):
         This test mocks node data retrieval, matplotlib plotting, image creation, and Matrix client operations to verify that the correct data is used, the plot title includes the node name and metric, and the method returns True.
         """
         self.plugin.matches = MagicMock(return_value=True)
+        _mock_upload.return_value = SimpleNamespace(
+            content_uri="mxc://example.org/graph"
+        )
 
         # Mock node data
         mock_node_data = [
@@ -722,6 +738,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             _mock_connect.return_value.rooms = {
                 "!test:matrix.org": SimpleNamespace(encrypted=False)
             }
+            _confirm_plaintext(_mock_connect.return_value, "!test:matrix.org")
             mmrelay.matrix_utils.matrix_client = _mock_connect.return_value
 
             room = MagicMock()
@@ -949,6 +966,7 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         mock_matrix_client = AsyncMock()
         mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
+        _confirm_plaintext(mock_matrix_client, "!r")
         mock_connect.return_value = mock_matrix_client
         mmrelay.matrix_utils.matrix_client = mock_matrix_client
         mock_fig = MagicMock()
@@ -1014,6 +1032,7 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         mock_matrix_client = AsyncMock()
         mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
+        _confirm_plaintext(mock_matrix_client, "!r")
         mock_connect.return_value = mock_matrix_client
         mmrelay.matrix_utils.matrix_client = mock_matrix_client
         mock_fig = MagicMock()
