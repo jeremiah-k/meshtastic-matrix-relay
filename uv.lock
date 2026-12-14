@@ -1289,7 +1289,7 @@ wheels = [
 
 [[package]]
 name = "medre"
-version = "0.3.5"
+version = "0.3.8"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "msgspec" },
@@ -1297,22 +1297,22 @@ dependencies = [
     { name = "pyyaml" },
     { name = "termaid" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/a7/72/484f29c3a851320b00438e1fe737ddabe4746a9613f42299f9477c0ae3c3/medre-0.3.5.tar.gz", hash = "sha256:f38279e9caebd6e889682e17299916e9ac9df06ad73bf11cffc7056e4e1acab3", size = 3796460, upload-time = "2026-12-09T17:42:54.518Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/24/21/a3e09be7e8603384b751f020acaaf5b201fcaa19ced5fcccc13aff82be27/medre-0.3.8.tar.gz", hash = "sha256:a02679b766f766fad47ac08d643f814e22df4325c061b7e1ad5bae21603bbfdf", size = 3855099, upload-time = "2026-12-13T03:42:31.567Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/49/bc/063f4d600bdae7c0e895053a42428e5081fdc8485966c092ac7321607564/medre-0.3.5-py3-none-any.whl", hash = "sha256:e23d479f0872965f9097a3f61f568445fae48c61bac60419926839f3afc1c69c", size = 1330887, upload-time = "2026-12-09T17:42:52.268Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/00/700f2c3ca5a369f001a6159ecbc0a92fc9523cbfc86c9a72626da5c4c747/medre-0.3.8-py3-none-any.whl", hash = "sha256:8c4337b9f84a54e5a7d52e93c56918753003e1da95753aefd788382ca59e8b63", size = 1359927, upload-time = "2026-12-13T03:42:29.508Z" },
 ]
 
 [[package]]
 name = "medre-adapter-matrix"
-version = "0.3.2"
+version = "0.3.4"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "medre" },
     { name = "mindroom-nio", extra = ["e2e"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/81/8c/df3e156e6b9e75d4ba587e1c7654069863c8019abee0e87abb37f157f3af/medre_adapter_matrix-0.3.2.tar.gz", hash = "sha256:2f35693e8b41167ee41eb9bee4cc2b4dffc53adbb377b9967f3d11244cdbdd48", size = 476281, upload-time = "2026-12-09T03:27:35.067Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/0c/45/de83d378642ccec8641ce495622b8c38c30caaa563f3cd68bc5dc938444f/medre_adapter_matrix-0.3.4.tar.gz", hash = "sha256:9367820ffcf779950d1a49f6a0a1b0ecdc0e865c252d5b8c01e988532e1bb34e", size = 476300, upload-time = "2026-12-12T20:22:32.163Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/93/d7/6094be44a16f45f5a3a035d0e2a5b5ed59fee801ae9bd1152f6649ebeda1/medre_adapter_matrix-0.3.2-py3-none-any.whl", hash = "sha256:b4d3d7cf820813a01629232e75729f101c39d449def4b6e8feec42b7f22a0d29", size = 188681, upload-time = "2026-12-09T03:27:33.435Z" },
+    { url = "https://files.pythonhosted.org/packages/46/d1/4b8507e956b4e0d88dfdceda02168913b2ad4c5c39d6a0cc872afdaddac9/medre_adapter_matrix-0.3.4-py3-none-any.whl", hash = "sha256:8ea55dc9a1e2689e247df849a31dc75d8e4047035a5f8a8cff3faa752bf80f4d", size = 188672, upload-time = "2026-12-12T20:22:30.944Z" },
 ]
 
 [[package]]
@@ -1392,8 +1392,8 @@ requires-dist = [
     { name = "haversine", specifier = "==2.9.0" },
     { name = "markdown", specifier = "==3.11.4" },
     { name = "matplotlib", specifier = "==3.11.2" },
-    { name = "medre", specifier = "==0.3.5" },
-    { name = "medre-adapter-matrix", specifier = "==0.3.2" },
+    { name = "medre", specifier = "==0.3.8" },
+    { name = "medre-adapter-matrix", specifier = "==0.3.4" },
     { name = "mindroom-nio", specifier = "==1.4.12" },
     { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.12" },
     { name = "mtjk", specifier = "==2.7.11.post17" },
@@ -2688,11 +2688,11 @@ wheels = [
 
 [[package]]
 name = "termaid"
-version = "0.15.0"
+version = "0.16.0"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/e2/1f/1fef711bd5a25f8e7e2471f9f695b03d43eb639346c548f4083cf5db212f/termaid-0.15.0.tar.gz", hash = "sha256:0b32934685d841e5e2009dcf373636a8f4dc07ae6f4cf374acec321b89e9c7ca", size = 418075, upload-time = "2026-12-04T16:52:59.894Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/61/ca/88239187a49a0795db44ebd0e996d45c1dd80204f079daf9d09e2a724f0f/termaid-0.16.0.tar.gz", hash = "sha256:511f7b7340bb8e0d962a80792854d6e6467cdfd2597da57d9b69e8430f290738", size = 490190, upload-time = "2026-12-10T12:22:56.217Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cc/67/801a8adebb15e67d847fba4c9c02c00f4a6c779c162318aa5d7b65ea6e72/termaid-0.15.0-py3-none-any.whl", hash = "sha256:49009f1d01c3548cd51cc40c423cefd7915f5f47f4fa0eba21fcf284b8f61486", size = 244286, upload-time = "2026-12-04T16:52:58.342Z" },
+    { url = "https://files.pythonhosted.org/packages/8c/f3/e70e48129ba02ac07448733f69ee421ca8fa53156e29f5e344c8065e0d44/termaid-0.16.0-py3-none-any.whl", hash = "sha256:514badbdbb9e7dbc4b984fd4df057a8a47c7714a22e63b1afb390a3982beb84e", size = 290611, upload-time = "2026-12-10T12:22:54.738Z" },
 ]
 
 [[package]]
