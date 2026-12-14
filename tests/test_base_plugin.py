@@ -860,20 +860,20 @@ class TestBasePlugin(unittest.TestCase):
         mock_connect_meshtastic.assert_called_once()
 
     @patch("mmrelay.meshtastic_utils.connect_meshtastic")
-    def test_get_my_node_id_caches_on_success(self, mock_connect_meshtastic):
-        """Test that get_my_node_id caches the node ID on a successful call."""
+    def test_get_my_node_id_follows_session_replacement(self, mock_connect_meshtastic):
+        """A plugin must not use the old radio's address after reconnect."""
         plugin = MockPlugin()
-        mock_client = MagicMock()
-        mock_client.myInfo.my_node_num = 123456789
-        mock_connect_meshtastic.return_value = mock_client
+        first = MagicMock()
+        first.myInfo.my_node_num = 123456789
+        replacement = MagicMock()
+        replacement.myInfo.my_node_num = 987654321
+        mock_connect_meshtastic.side_effect = [first, None, replacement, replacement]
 
-        # First call should connect and cache
-        self.assertEqual(plugin.get_my_node_id(), 123456789)
-        mock_connect_meshtastic.assert_called_once()
-
-        # Second call should use the cache
-        self.assertEqual(plugin.get_my_node_id(), 123456789)
-        mock_connect_meshtastic.assert_called_once()  # Still called only once
+        self.assertTrue(plugin.is_direct_message({"to": 123456789}))
+        self.assertIsNone(plugin.get_my_node_id())
+        self.assertFalse(plugin.is_direct_message({"to": 123456789}))
+        self.assertTrue(plugin.is_direct_message({"to": 987654321}))
+        self.assertEqual(mock_connect_meshtastic.call_count, 4)
 
     @patch("mmrelay.meshtastic_utils.connect_meshtastic")
     def test_get_my_node_id_no_client(self, mock_connect_meshtastic):
@@ -949,29 +949,9 @@ class TestBasePlugin(unittest.TestCase):
         self.assertFalse(result)
 
     @patch("mmrelay.meshtastic_utils.connect_meshtastic")
-    def test_get_my_node_id_no_cache_no_client(self, mock_connect_meshtastic):
-        """Test that get_my_node_id returns None when no client and no cache."""
-        plugin = MockPlugin()
-
-        # Ensure no cache exists
-        if hasattr(plugin, "_my_node_id"):
-            delattr(plugin, "_my_node_id")
-
-        mock_connect_meshtastic.return_value = None
-
-        result = plugin.get_my_node_id()
-
-        self.assertIsNone(result)
-        mock_connect_meshtastic.assert_called_once()
-
-    @patch("mmrelay.meshtastic_utils.connect_meshtastic")
     def test_is_direct_message_with_none_node_id(self, mock_connect_meshtastic):
         """Test is_direct_message when get_my_node_id returns None."""
         plugin = MockPlugin()
-
-        # Ensure no cache exists
-        if hasattr(plugin, "_my_node_id"):
-            delattr(plugin, "_my_node_id")
 
         # Mock connect_meshtastic to return None (no client)
         mock_connect_meshtastic.return_value = None
