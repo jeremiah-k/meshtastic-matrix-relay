@@ -281,10 +281,10 @@ async def send_room_image(
                     message="Attachment does not match room encryption state"
                 )
             )
+        mimetype = getattr(upload_response, "image_mimetype", None)
+        if not isinstance(mimetype, str) or not mimetype:
+            mimetype = _image_mimetype(filename)
         if encryption_info:
-            mimetype = getattr(upload_response, "image_mimetype", None)
-            if not isinstance(mimetype, str) or not mimetype:
-                mimetype = _image_mimetype(filename)
             content: dict[str, Any] = {
                 "msgtype": "m.image",
                 "body": filename,
@@ -296,6 +296,7 @@ async def send_room_image(
                 "msgtype": "m.image",
                 "url": content_uri,
                 "body": filename,
+                "info": {"mimetype": mimetype},
             }
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
