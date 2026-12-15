@@ -52,8 +52,11 @@ async def test_send_room_image_raises_on_room_send_error():
     mock_upload.content_uri = "mxc://example.com/test"
     mock_upload.encryption_info = None
 
-    with pytest.raises(ImageUploadError):
+    with pytest.raises(ImageUploadError, match="forbidden") as exc:
         await send_room_image(mock_client, "!room:matrix.org", mock_upload, "test.png")
+    assert exc.value.upload_response is error_resp
+    assert exc.value.upload_response.status_code == "M_FORBIDDEN"
+    mock_client.room_send.assert_awaited_once()
 
 
 @patch("mmrelay.matrix_utils.io.BytesIO")
@@ -1014,3 +1017,15 @@ async def test_direct_image_send_refuses_plaintext_in_encrypted_room():
     with pytest.raises(ImageUploadError):
         await send_room_image(client, "!room:example.org", response)
     client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event_id", ["$", "$bad id", "$bad\n", "$é", "$" + "x" * 255])
+async def test_image_send_rejects_malformed_confirmation_identity(event_id):
+    room_id = "!room:matrix.org"
+    client = MagicMock()
+    setup_plain_room(client, room_id)
+    client.room_send = AsyncMock(return_value=confirmed_send(room_id, event_id))
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    with pytest.raises(ImageUploadError, match="not confirmed"):
+        await send_room_image(client, room_id, response)
+    client.room_send.assert_awaited_once()

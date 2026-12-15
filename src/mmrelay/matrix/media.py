@@ -313,10 +313,21 @@ async def send_room_image(
             and send_response.room_id == room_id
             and isinstance(send_response.event_id, str)
             and send_response.event_id.startswith("$")
-            and len(send_response.event_id) > 1
+            and 2 <= len(send_response.event_id) <= 255
+            and send_response.event_id.isascii()
+            and send_response.event_id.isprintable()
+            and " " not in send_response.event_id
             and type(http_status) is int
             and 200 <= http_status < 300
         ):
+            if isinstance(send_response, RoomSendError):
+                facade.logger.error(
+                    "Image delivery to room %s was not confirmed (%s): %r",
+                    room_id,
+                    send_response.status_code,
+                    send_response.message,
+                )
+                raise ImageUploadError(send_response)
             facade.logger.error(
                 "Image delivery to room %s was not confirmed (%s)",
                 room_id,
