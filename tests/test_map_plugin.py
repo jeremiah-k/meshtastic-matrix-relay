@@ -296,6 +296,7 @@ class TestImageUploadAndSend(unittest.TestCase):
                     "msgtype": "m.image",
                     "url": "mxc://example.com/test123",
                     "body": "test.png",
+                    "info": {"mimetype": "image/png"},
                 },
             )
 

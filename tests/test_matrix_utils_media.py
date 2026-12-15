@@ -109,6 +109,7 @@ async def test_send_room_image():
     assert content["msgtype"] == "m.image"
     assert content["url"] == "mxc://matrix.org/test123"
     assert content["body"] == "test.png"
+    assert content["info"]["mimetype"] == "image/png"
 
 
 async def test_send_room_image_raises_on_missing_content_uri():
@@ -154,6 +155,7 @@ async def test_send_room_image_with_reply_to_event_id():
     assert content["msgtype"] == "m.image"
     assert content["url"] == "mxc://matrix.org/test123"
     assert content["body"] == "test.png"
+    assert content["info"]["mimetype"] == "image/png"
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$event"}}
 
 
@@ -707,6 +709,7 @@ async def test_send_image_unencrypted_room_keeps_plaintext_url():
     content = client.room_send.await_args.kwargs["content"]
     assert content["url"] == "mxc://example.org/plain"
     assert "file" not in content
+    assert content["info"]["mimetype"] == "image/png"
 
 
 async def test_send_image_unknown_encryption_state_fails_before_upload():
