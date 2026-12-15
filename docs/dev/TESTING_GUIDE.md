@@ -817,11 +817,17 @@ regressions that mocked tests cannot.
 
 Typical validation:
 
-1. Bring up the normal profile in the lab checkout (`lab/up.sh --normal`).
+1. Select and record the exact relay candidate revision before bringing up the
+   normal profile in the lab checkout (`lab/up.sh --normal`). Use the lab
+   source-selection workflow; do not silently test the default relay pin.
+   Existing volumes require explicit approval before reset.
 2. Run the relevant scenarios with `lab/run-scenarios.sh`, at minimum the
    `normal-*` suite for broad relay changes. Add or extend a scenario when a
    change introduces new plugin, attachment, or wire behavior.
-3. Include the scenarios run and the result/evidence log paths in the PR.
+3. Include the source stamp, scenarios run, and result/evidence log paths in
+   the PR. Distinguish encrypted outer-event evidence from recipient-side
+   decryption and encrypted-media download; Docker does not establish BLE or
+   physical RF qualification.
 
 Small, isolated changes still only need targeted tests plus lint and type checks.
 
