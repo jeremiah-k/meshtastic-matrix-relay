@@ -484,6 +484,7 @@ class TestImageUploadAndSend:
                     "body": "test.png",
                     "info": {"mimetype": "image/png"},
                 },
+                ignore_unverified_devices=True,
             )
 
         asyncio.run(run_test())
