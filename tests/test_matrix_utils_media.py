@@ -848,6 +848,7 @@ async def test_send_room_image_encrypted_content_from_response_attribute():
     assert content["file"]["key"] == _ENCRYPTION_INFO["key"]
     assert "url" not in content
     assert content["info"]["mimetype"] == "image/png"
+    assert client.room_send.await_args.kwargs["ignore_unverified_devices"] is True
 
 
 @pytest.mark.parametrize("incomplete_info", _INCOMPLETE_ENCRYPTION_INFO)

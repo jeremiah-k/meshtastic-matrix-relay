@@ -309,6 +309,7 @@ async def send_room_image(
                 room_id=room_id,
                 message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
                 content=content,
+                ignore_unverified_devices=True,
             )
         except _MEDIA_COMM_EXCEPTIONS as exc:
             # A transport failure cannot establish whether the send reached
