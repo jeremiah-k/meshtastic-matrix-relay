@@ -165,7 +165,10 @@ def trusted_peer_metadata(
     reference = source["native_ref"]
     if reference is not None and (
         reference["adapter"] != source["adapter"]
-        or reference["native_channel_id"] != source["channel"]
+        or (
+            reference["native_channel_id"] is not None
+            and reference["native_channel_id"] != source["channel"]
+        )
     ):
         return None
     facts = source.get("native_facts", {})
