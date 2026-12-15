@@ -667,8 +667,13 @@ async def test_persistence_cannot_land_an_older_snapshot_last() -> None:
 
 def test_markdown_escape_treats_radio_text_as_data() -> None:
     assert _markdown_text("**bold** [x](https://bad) <tag>") == (
-        r"\*\*bold\*\* \[x\]\(https://bad\) &lt;tag&gt;"
+        r"\*\*bold\*\* \[x\](https://bad) &lt;tag&gt;"
     )
+    assert _markdown_text("LABBEACON-1797349065-328593") == (
+        "LABBEACON-1797349065-328593"
+    )
+    assert _markdown_text("- list item") == r"\- list item"
+    assert _markdown_text("1. list item") == r"1\. list item"
 
 
 def test_room_visibility_follows_channel_mapping(
