@@ -40,10 +40,10 @@ def _confirm_plaintext(client, room_id):
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 
-class TestTelemetryPlugin(unittest.TestCase):
+class TestTelemetryPlugin:
     """Test cases for the telemetry plugin."""
 
-    def setUp(self):
+    def setup_method(self):
         """
         Initializes the test environment by creating a Plugin instance and mocking its logger, database operations, and Matrix client methods.
         """
@@ -66,13 +66,13 @@ class TestTelemetryPlugin(unittest.TestCase):
         """
         Test that the plugin's name attribute is set to "telemetry".
         """
-        self.assertEqual(self.plugin.plugin_name, "telemetry")
+        assert self.plugin.plugin_name == "telemetry"
 
     def test_max_data_rows_per_node(self):
         """
         Verify that the plugin's maximum number of data rows per node is set to 50.
         """
-        self.assertEqual(self.plugin.max_data_rows_per_node, 50)
+        assert self.plugin.max_data_rows_per_node == 50
 
     def test_commands(self):
         """
@@ -80,16 +80,14 @@ class TestTelemetryPlugin(unittest.TestCase):
         """
         commands = self.plugin.commands()
         expected = ["batteryLevel", "voltage", "airUtilTx"]
-        self.assertEqual(commands, expected)
+        assert commands == expected
 
     def test_description(self):
         """
         Verify that the plugin's description method returns the expected summary string.
         """
         description = self.plugin.description
-        self.assertEqual(
-            description, "Graph of avg Mesh telemetry value for last 12 hours"
-        )
+        assert description == "Graph of avg Mesh telemetry value for last 12 hours"
 
     def test_get_matrix_commands(self):
         """
@@ -97,14 +95,14 @@ class TestTelemetryPlugin(unittest.TestCase):
         """
         commands = self.plugin.get_matrix_commands()
         expected = ["batteryLevel", "voltage", "airUtilTx"]
-        self.assertEqual(commands, expected)
+        assert commands == expected
 
     def test_get_mesh_commands(self):
         """
         Test that the plugin's get_mesh_commands method returns an empty list.
         """
         commands = self.plugin.get_mesh_commands()
-        self.assertEqual(commands, [])
+        assert commands == []
 
     def test_generate_timeperiods_default(self):
         """
@@ -121,19 +119,19 @@ class TestTelemetryPlugin(unittest.TestCase):
             intervals = self.plugin._generate_timeperiods()
 
             # Should have 13 intervals (12 hours + 1 for end time)
-            self.assertEqual(len(intervals), 13)
+            assert len(intervals) == 13
 
             # First interval should be 12 hours ago
             expected_start = mock_now - timedelta(hours=12)
-            self.assertEqual(intervals[0], expected_start)
+            assert intervals[0] == expected_start
 
             # Last interval should be current time
-            self.assertEqual(intervals[-1], mock_now)
+            assert intervals[-1] == mock_now
 
             # Each interval should be 1 hour apart
             for i in range(len(intervals) - 1):
                 diff = intervals[i + 1] - intervals[i]
-                self.assertEqual(diff, timedelta(hours=1))
+                assert diff == timedelta(hours=1)
 
     def test_generate_timeperiods_custom_hours(self):
         """
@@ -149,11 +147,11 @@ class TestTelemetryPlugin(unittest.TestCase):
             intervals = self.plugin._generate_timeperiods(hours=6)
 
             # Should have 7 intervals (6 hours + 1 for end time)
-            self.assertEqual(len(intervals), 7)
+            assert len(intervals) == 7
 
             # First interval should be 6 hours ago
             expected_start = mock_now - timedelta(hours=6)
-            self.assertEqual(intervals[0], expected_start)
+            assert intervals[0] == expected_start
 
     def test_handle_meshtastic_message_valid_telemetry(self):
         """
@@ -187,20 +185,20 @@ class TestTelemetryPlugin(unittest.TestCase):
             )
 
             # Should return False (doesn't relay to Matrix)
-            self.assertFalse(result)
+            assert not result
 
             # Should store telemetry data
             self.plugin.set_node_data.assert_called_once()
             call_args = self.plugin.set_node_data.call_args
-            self.assertEqual(call_args.kwargs["meshtastic_id"], "!12345678")
+            assert call_args.kwargs["meshtastic_id"] == "!12345678"
 
             # Check stored data structure
             stored_data = call_args.kwargs["node_data"]
-            self.assertEqual(len(stored_data), 1)
-            self.assertEqual(stored_data[0]["time"], 1642248000)
-            self.assertEqual(stored_data[0]["batteryLevel"], 85)
-            self.assertEqual(stored_data[0]["voltage"], 4.2)
-            self.assertEqual(stored_data[0]["airUtilTx"], 12.5)
+            assert len(stored_data) == 1
+            assert stored_data[0]["time"] == 1642248000
+            assert stored_data[0]["batteryLevel"] == 85
+            assert stored_data[0]["voltage"] == 4.2
+            assert stored_data[0]["airUtilTx"] == 12.5
 
         import asyncio
 
@@ -234,16 +232,14 @@ class TestTelemetryPlugin(unittest.TestCase):
                 packet, "formatted_message", "longname", "meshnet_name"
             )
 
-            self.assertFalse(result)
+            assert not result
 
             # Check stored data has None for missing metrics (data integrity fix)
             call_args = self.plugin.set_node_data.call_args
             stored_data = call_args.kwargs["node_data"]
-            self.assertEqual(stored_data[0]["batteryLevel"], 75)
-            self.assertIsNone(stored_data[0]["voltage"])  # Missing field stored as None
-            self.assertIsNone(
-                stored_data[0]["airUtilTx"]
-            )  # Missing field stored as None
+            assert stored_data[0]["batteryLevel"] == 75
+            assert stored_data[0]["voltage"] is None  # Missing field stored as None
+            assert stored_data[0]["airUtilTx"] is None  # Missing field stored as None
 
         import asyncio
 
@@ -269,7 +265,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             )
 
             # Should return False (not processed)
-            self.assertFalse(result)
+            assert not result
 
             # Should not store any data
             self.plugin.set_node_data.assert_not_called()
@@ -304,7 +300,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             )
 
             # Should return False (not processed)
-            self.assertFalse(result)
+            assert not result
 
             # Should not store any data
             self.plugin.set_node_data.assert_not_called()
@@ -330,7 +326,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 packet, "formatted_message", "longname", "meshnet_name"
             )
 
-            self.assertFalse(result)
+            assert not result
             self.plugin.get_node_data.assert_not_called()
             self.plugin.set_node_data.assert_not_called()
 
@@ -345,7 +341,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             result = await self.plugin.handle_meshtastic_message(
                 {"decoded": "not_a_dict"}, "f", "l", "m"
             )
-            self.assertFalse(result)
+            assert not result
 
         asyncio.run(run_test())
 
@@ -354,7 +350,7 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         async def run_test() -> None:
             result = await self.plugin.handle_meshtastic_message({}, "f", "l", "m")
-            self.assertFalse(result)
+            assert not result
 
         asyncio.run(run_test())
 
@@ -374,9 +370,9 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         async def run_test() -> None:
             result = await self.plugin.handle_meshtastic_message(packet, "f", "l", "m")
-            self.assertFalse(result)
+            assert not result
             stored = self.plugin.set_node_data.call_args.kwargs["node_data"]
-            self.assertEqual(stored[0]["time"], 9999)
+            assert stored[0]["time"] == 9999
 
         asyncio.run(run_test())
 
@@ -396,9 +392,9 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         async def run_test() -> None:
             result = await self.plugin.handle_meshtastic_message(packet, "f", "l", "m")
-            self.assertFalse(result)
+            assert not result
             stored = self.plugin.set_node_data.call_args.kwargs["node_data"]
-            self.assertEqual(stored[0]["time"], 5555)
+            assert stored[0]["time"] == 5555
 
         asyncio.run(run_test())
 
@@ -419,9 +415,9 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         async def run_test() -> None:
             result = await self.plugin.handle_meshtastic_message(packet, "f", "l", "m")
-            self.assertFalse(result)
+            assert not result
             stored = self.plugin.set_node_data.call_args.kwargs["node_data"]
-            self.assertEqual(len(stored), 2)
+            assert len(stored) == 2
 
         asyncio.run(run_test())
 
@@ -442,9 +438,9 @@ class TestTelemetryPlugin(unittest.TestCase):
 
         async def run_test() -> None:
             result = await self.plugin.handle_meshtastic_message(packet, "f", "l", "m")
-            self.assertFalse(result)
+            assert not result
             stored = self.plugin.set_node_data.call_args.kwargs["node_data"]
-            self.assertEqual(len(stored), 2)
+            assert len(stored) == 2
 
         asyncio.run(run_test())
 
@@ -459,7 +455,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         event.source = {"content": {"formatted_body": ""}}
         result = self.plugin.matches(event)
 
-        self.assertTrue(result)
+        assert result
 
     def test_matches_with_no_command(self):
         """
@@ -472,7 +468,7 @@ class TestTelemetryPlugin(unittest.TestCase):
         event.source = {"content": {"formatted_body": ""}}
         result = self.plugin.matches(event)
 
-        self.assertFalse(result)
+        assert not result
 
     def test_handle_room_message_no_match(self):
         """
@@ -490,7 +486,7 @@ class TestTelemetryPlugin(unittest.TestCase):
             Asynchronously tests that handling a room message returns False and verifies that the matches method is called once with the event.
             """
             result = await self.plugin.handle_room_message(room, event, "full_message")
-            self.assertFalse(result)
+            assert not result
             self.plugin.matches.assert_called_once_with(event)
 
         import asyncio
@@ -521,7 +517,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, full_message
                 )
-                self.assertFalse(result)
+                assert not result
 
             asyncio.run(run_test())
 
@@ -584,7 +580,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                     room, event, full_message
                 )
 
-                self.assertTrue(result)
+                assert result
 
                 # Should create plot
                 mock_subplots.assert_called_once()
@@ -677,15 +673,15 @@ class TestTelemetryPlugin(unittest.TestCase):
                     room, event, full_message
                 )
 
-                self.assertTrue(result)
+                assert result
 
                 # Upload must be requested encrypted and carry decryption metadata
                 mock_upload.assert_awaited_once()
-                self.assertIs(mock_upload.await_args.kwargs["encrypt"], True)
+                assert mock_upload.await_args.kwargs["encrypt"] is True
                 mock_send_image.assert_awaited_once()
-                self.assertEqual(
-                    mock_send_image.await_args.kwargs["encryption_info"],
-                    encryption_info,
+                assert (
+                    mock_send_image.await_args.kwargs["encryption_info"]
+                    == encryption_info
                 )
 
                 # Should send success reaction
@@ -763,15 +759,15 @@ class TestTelemetryPlugin(unittest.TestCase):
                         room, event, full_message
                     )
 
-                    self.assertTrue(result)
+                    assert result
 
                     # Should get data for specific node
                     self.plugin.get_node_data.assert_called_with("NodeABC")
 
                     # Should set title with node name
                     title_call = mock_ax.set_title.call_args[0][0]
-                    self.assertIn("NodeABC", title_call)
-                    self.assertIn("voltage", title_call)
+                    assert "NodeABC" in title_call
+                    assert "voltage" in title_call
 
                     self.plugin.send_matrix_reaction.assert_called_once_with(
                         "!test:matrix.org", event.event_id, "✅"
@@ -800,7 +796,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
+                assert result
                 self.plugin.send_matrix_reaction.assert_not_called()
 
             asyncio.run(run_test())
@@ -832,11 +828,11 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel NodeX"
                 )
-                self.assertTrue(result)
+                assert result
                 self.plugin.send_matrix_message.assert_awaited_once()
-                self.assertIn(
-                    "No telemetry data",
-                    self.plugin.send_matrix_message.call_args.args[1],
+                assert (
+                    "No telemetry data"
+                    in self.plugin.send_matrix_message.call_args.args[1]
                 )
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
@@ -887,7 +883,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
+                assert result
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "✅"
                 )
@@ -936,8 +932,8 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
-                self.assertGreaterEqual(mock_matrix_client.room_send.await_count, 1)
+                assert result
+                assert mock_matrix_client.room_send.await_count >= 1
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
                 )
@@ -996,7 +992,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
+                assert result
                 mock_ax.plot.assert_called_once()
 
             asyncio.run(run_test())
@@ -1060,7 +1056,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
+                assert result
                 mock_ax.plot.assert_called_once()
 
             asyncio.run(run_test())
@@ -1091,7 +1087,7 @@ class TestTelemetryPlugin(unittest.TestCase):
                 result = await self.plugin.handle_room_message(
                     room, event, "!batteryLevel"
                 )
-                self.assertTrue(result)
+                assert result
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
                 )
