@@ -380,10 +380,11 @@ def get_map(
             except (TypeError, ValueError):
                 precision_radius_m = None
         if precision_radius_m is not None and circle_cls and color_cls:
+            # staticmaps.Circle expects its radius in kilometers.
             context.add_object(
                 circle_cls(
                     radio,
-                    precision_radius_m,
+                    precision_radius_m / 1000.0,
                     fill_color=color_cls(0, 0, 0, 48),
                     color=color_cls(0, 0, 0, 64),
                 )
