@@ -1064,3 +1064,43 @@ async def test_separate_image_upload_preserves_known_mimetype_only(
         assert content["info"] == {"mimetype": expected}
     assert ("file" in content) is encrypted
     assert ("url" in content) is not encrypted
+
+
+def test_image_upload_error_keeps_plain_message():
+    error = ImageUploadError("Matrix client unavailable")
+    assert str(error) == "Image upload failed: Matrix client unavailable"
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_image_send_transport_failure_is_unconfirmed(encrypted):
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    client = (
+        _encrypted_room_client(response, dict(_ENCRYPTION_INFO))
+        if encrypted
+        else _plain_room_client(response)
+    )
+    failure = ClientConnectionError("connection lost")
+    client.room_send.side_effect = failure
+
+    with pytest.raises(ImageUploadError, match="not confirmed") as exc:
+        await send_image(client, "!room:example.org", FakePngImage())
+
+    assert exc.value.__cause__ is failure
+    client.upload.assert_awaited_once()
+    client.room_send.assert_awaited_once()
+
+
+async def test_image_upload_transport_failure_stops_before_room_send():
+    client = _plain_room_client(None)
+    client.upload.side_effect = ClientConnectionError("connection lost")
+    with pytest.raises(ImageUploadError, match="connection lost"):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_not_awaited()
+
+
+async def test_image_send_cancellation_propagates():
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    client.room_send.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_awaited_once()
