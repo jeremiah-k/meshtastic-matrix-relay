@@ -31,7 +31,8 @@ _LISTEN_FLAG = 1
 _MAX_STORED_BEACONS = 20
 _HISTORY_STORAGE_KEY = "__history__"
 _JOIN_URL_PREFIX = "https://meshtastic.org/e/#"
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!|>~-])")
+_MARKDOWN_INLINE = re.compile(r"([\\`*_\[\]])")
+_MARKDOWN_ORDERED_LIST = re.compile(r"^(\d+)([.)])")
 
 
 class _MeshBeaconConfigProtocol(Protocol):
@@ -219,7 +220,10 @@ def _clean_text(value: object, *, limit: int = 180) -> str:
 
 def _markdown_text(value: object, *, limit: int = 180) -> str:
     clean = html.escape(_clean_text(value, limit=limit), quote=False)
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", clean)
+    escaped = _MARKDOWN_INLINE.sub(r"\\\1", clean)
+    if escaped.startswith(("#", ">", "+", "-")):
+        return "\\" + escaped
+    return _MARKDOWN_ORDERED_LIST.sub(r"\1\\\2", escaped, count=1)
 
 
 def _psk_config_value(psk: object) -> str:
