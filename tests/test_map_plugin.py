@@ -17,7 +17,7 @@ import sys
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import ANY, AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
@@ -327,15 +327,28 @@ class TestGetMapCairoRendering(unittest.TestCase):
         with patch("mmrelay.plugins.map_plugin.PILImage") as mock_pil:
             image = _cairo_surface_to_pillow(mock_surface)
 
-        raw_mode = "BGRA" if sys.byteorder == "little" else "ARGB"
-        mock_pil.frombuffer.assert_called_once_with(
-            "RGBA", (7, 4), ANY, "raw", raw_mode, 32, 1
+        raw_mode = "BGRa" if sys.byteorder == "little" else "aRGB"
+        mock_pil.frombytes.assert_called_once_with(
+            "RGBa", (7, 4), b"\x00" * 128, "raw", raw_mode, 32, 1
         )
-        self.assertIs(image, mock_pil.frombuffer.return_value)
+        mock_pil.frombytes.return_value.convert.assert_called_once_with("RGBA")
+        self.assertIs(image, mock_pil.frombytes.return_value.convert.return_value)
         calls = [name for name, _args, _kwargs in mock_surface.mock_calls]
         self.assertIn("flush", calls)
         self.assertIn("finish", calls)
         self.assertLess(calls.index("flush"), calls.index("finish"))
+
+    def test_cairo_surface_is_finished_when_conversion_fails(self):
+        surface = MagicMock()
+        surface.get_width.return_value = 1
+        surface.get_height.return_value = 1
+        surface.get_stride.return_value = 4
+        surface.get_data.return_value = b"\x00" * 4
+        with patch("mmrelay.plugins.map_plugin.PILImage") as mock_pil:
+            mock_pil.frombytes.side_effect = ValueError("conversion failed")
+            with self.assertRaises(ValueError):
+                _cairo_surface_to_pillow(surface)
+        surface.finish.assert_called_once_with()
 
     def test_cairo_surface_to_pillow_preserves_pixels(self):
         """
@@ -354,7 +367,7 @@ class TestGetMapCairoRendering(unittest.TestCase):
                 f"sys.path.insert(0, {src_dir!r})",
                 "import cairo",
                 "from mmrelay.plugins.map_plugin import _cairo_surface_to_pillow",
-                "surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 2, 1)",
+                "surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 3, 1)",
                 "context = cairo.Context(surface)",
                 "context.set_source_rgba(1, 0, 0, 1)",
                 "context.rectangle(0, 0, 1, 1)",
@@ -362,11 +375,15 @@ class TestGetMapCairoRendering(unittest.TestCase):
                 "context.set_source_rgba(0, 1, 0, 1)",
                 "context.rectangle(1, 0, 1, 1)",
                 "context.fill()",
+                "context.set_source_rgba(1, 0, 0, 0.5)",
+                "context.rectangle(2, 0, 1, 1)",
+                "context.fill()",
                 "image = _cairo_surface_to_pillow(surface)",
-                "assert image.size == (2, 1), image.size",
+                "assert image.size == (3, 1), image.size",
                 "assert image.mode == 'RGBA', image.mode",
                 "assert image.getpixel((0, 0)) == (255, 0, 0, 255), image.getpixel((0, 0))",
                 "assert image.getpixel((1, 0)) == (0, 255, 0, 255), image.getpixel((1, 0))",
+                "assert image.getpixel((2, 0)) == (255, 0, 0, 128), image.getpixel((2, 0))",
             ]
         )
         result = subprocess.run(  # nosec B603 - driver text is a static string

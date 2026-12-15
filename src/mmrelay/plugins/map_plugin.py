@@ -409,22 +409,24 @@ def _cairo_surface_to_pillow(surface: Any) -> PILImage.Image:
     Returns:
         PIL.Image.Image: RGBA copy of the surface contents; the surface is released after conversion.
     """
-    width, height = int(surface.get_width()), int(surface.get_height())
-    surface.flush()
-    # Cairo stores ARGB32 samples in native byte order; PIL spells the same
-    # byte order as BGRA on little-endian and ARGB on big-endian hosts.
-    raw_mode = "BGRA" if sys.byteorder == "little" else "ARGB"
-    image = PILImage.frombuffer(
-        "RGBA",
-        (width, height),
-        surface.get_data(),
-        "raw",
-        raw_mode,
-        int(surface.get_stride()),
-        1,
-    )
-    surface.finish()
-    return image
+    try:
+        width, height = int(surface.get_width()), int(surface.get_height())
+        surface.flush()
+        # ARGB32 uses premultiplied alpha in native byte order. Decode into
+        # Pillow's premultiplied RGBa mode, then recover straight RGBA. The
+        # explicit copy keeps the image independent of the Cairo surface.
+        raw_mode = "BGRa" if sys.byteorder == "little" else "aRGB"
+        return PILImage.frombytes(
+            "RGBa",
+            (width, height),
+            bytes(surface.get_data()),
+            "raw",
+            raw_mode,
+            int(surface.get_stride()),
+            1,
+        ).convert("RGBA")
+    finally:
+        surface.finish()
 
 
 def _render_map_image(
