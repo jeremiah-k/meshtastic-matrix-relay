@@ -274,6 +274,34 @@ class MockRoomSendError(Exception):
 nio_mock.RoomSendError = MockRoomSendError
 
 
+class MockRoomSendResponse:
+    """Model a successful room send with its SDK response fields."""
+
+    def __init__(self, event_id: str, room_id: str):
+        self.event_id = event_id
+        self.room_id = room_id
+        self.transport_response = None
+
+
+nio_mock.RoomSendResponse = MockRoomSendResponse
+
+
+class MockRoomGetStateEventError:
+    """Represent the SDK's room-specific HTTP state-query rejection."""
+
+    def __init__(self, room_id: str, status_code: str, http_status: int | None):
+        self.room_id = room_id
+        self.status_code = status_code
+        self.http_status = http_status
+
+    @classmethod
+    def from_dict(cls, parsed_dict, room_id):
+        return cls(room_id, parsed_dict.get("errcode"), None)
+
+
+nio_mock.RoomGetStateEventError = MockRoomGetStateEventError
+
+
 # Mock ToDevice response classes for isinstance checks
 class MockToDeviceResponse:
     """Mock ToDeviceResponse for testing."""

@@ -31,7 +31,8 @@ _LISTEN_FLAG = 1
 _MAX_STORED_BEACONS = 20
 _HISTORY_STORAGE_KEY = "__history__"
 _JOIN_URL_PREFIX = "https://meshtastic.org/e/#"
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_{}\[\]()#+.!|>~-])")
+_MARKDOWN_INLINE = re.compile(r"([\\`*_\[\]])")
+_MARKDOWN_ORDERED_LIST = re.compile(r"^(\d+)([.)])")
 
 
 class _MeshBeaconConfigProtocol(Protocol):
@@ -219,7 +220,10 @@ def _clean_text(value: object, *, limit: int = 180) -> str:
 
 def _markdown_text(value: object, *, limit: int = 180) -> str:
     clean = html.escape(_clean_text(value, limit=limit), quote=False)
-    return _MARKDOWN_SPECIAL.sub(r"\\\1", clean)
+    escaped = _MARKDOWN_INLINE.sub(r"\\\1", clean)
+    if escaped.startswith(("#", ">", "+", "-")):
+        return "\\" + escaped
+    return _MARKDOWN_ORDERED_LIST.sub(r"\1\\\2", escaped, count=1)
 
 
 def _psk_config_value(psk: object) -> str:
@@ -1108,43 +1112,8 @@ class Plugin(BasePlugin):
                 "Scan to review this invitation in a Meshtastic client.",
                 formatted=True,
             )
-            room = matrix_client.rooms.get(room_id)
-            if room is None or not isinstance(room.encrypted, bool):
-                raise ImageUploadError("Room encryption state unavailable")
             filename = f"mesh-beacon-{record.record_id}.png"
-            if room.encrypted:
-                buffer = io.BytesIO()
-                await asyncio.to_thread(image.save, buffer, format="PNG")
-                buffer.seek(0)
-                response, encryption = await matrix_client.upload(
-                    buffer,
-                    content_type="image/png",
-                    filename=filename,
-                    filesize=len(buffer.getbuffer()),
-                    encrypt=True,
-                )
-                content_uri = getattr(response, "content_uri", None)
-                if (
-                    not isinstance(content_uri, str)
-                    or not content_uri
-                    or not encryption
-                ):
-                    raise ImageUploadError(response)
-                content = {
-                    "msgtype": "m.image",
-                    "body": filename,
-                    "file": {**encryption, "url": content_uri},
-                    "info": {"mimetype": "image/png"},
-                }
-                result = await matrix_client.room_send(
-                    room_id=room_id,
-                    message_type="m.room.message",
-                    content=content,
-                )
-                if isinstance(result, RoomSendError):
-                    raise ImageUploadError(result)
-            else:
-                await send_image(matrix_client, room_id, image, filename=filename)
+            await send_image(matrix_client, room_id, image, filename=filename)
         except ImageUploadError:
             self.logger.exception("Failed to send Mesh Beacon QR image")
             await self.send_matrix_message(

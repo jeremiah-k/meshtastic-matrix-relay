@@ -21,6 +21,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
+from nio import RoomGetStateEventError, RoomSendResponse
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -43,6 +44,15 @@ from mmrelay.plugins.map_plugin import (
     precision_bits_to_meters,
 )
 from tests.constants import TEST_LAT_SF, TEST_LON_SF
+
+
+def _confirm_plaintext(client, room_id):
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.room_get_state_event = AsyncMock(return_value=response)
+
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
@@ -394,10 +404,10 @@ class TestGetMapCairoRendering:
         assert result.returncode == 0, f"conversion driver failed:\n{result.stderr}"
 
 
-class TestImageUploadAndSend(unittest.TestCase):
+class TestImageUploadAndSend:
     """Test cases for image upload and sending functionality."""
 
-    def setUp(self):
+    def setup_method(self):
         """
         Prepare MagicMock and AsyncMock instances for client, image, and upload response used in image upload and send tests.
         """
@@ -410,7 +420,7 @@ class TestImageUploadAndSend(unittest.TestCase):
         self.mock_upload_response.content_uri = "mxc://example.com/test123"
         self.mock_upload_response.encryption_info = None
 
-    def tearDown(self):
+    def teardown_method(self):
         """
         Reset mocks and clear references to prevent cross-test contamination and coroutine warnings after each test.
         """
@@ -442,7 +452,7 @@ class TestImageUploadAndSend(unittest.TestCase):
                     self.mock_client, self.mock_image, "test.png"
                 )
 
-                self.assertEqual(result, self.mock_upload_response)
+                assert result == self.mock_upload_response
                 self.mock_client.upload.assert_awaited_once()
 
         asyncio.run(run_test())
@@ -454,6 +464,12 @@ class TestImageUploadAndSend(unittest.TestCase):
 
         async def run_test() -> None:
             room_id = "!test:example.com"
+            self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+            _confirm_plaintext(self.mock_client, room_id)
+            mmrelay.matrix_utils.matrix_client = self.mock_client
+            response = RoomSendResponse("$sent", room_id)
+            response.transport_response = SimpleNamespace(status=200)
+            self.mock_client.room_send.return_value = response
 
             await send_room_image(
                 self.mock_client, room_id, self.mock_upload_response, "test.png"
@@ -466,6 +482,7 @@ class TestImageUploadAndSend(unittest.TestCase):
                     "msgtype": "m.image",
                     "url": "mxc://example.com/test123",
                     "body": "test.png",
+                    "info": {"mimetype": "image/png"},
                 },
             )
 
@@ -490,6 +507,7 @@ class TestImageUploadAndSend(unittest.TestCase):
             """
             room_id = "!test:example.com"
             self.mock_client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+            _confirm_plaintext(self.mock_client, room_id)
             mmrelay.matrix_utils.matrix_client = self.mock_client
             mock_upload_image.return_value = self.mock_upload_response
 
@@ -513,10 +531,10 @@ class TestImageUploadAndSend(unittest.TestCase):
         asyncio.run(run_test())
 
 
-class TestMapPlugin(unittest.TestCase):
+class TestMapPlugin:
     """Test cases for the map Plugin class."""
 
-    def setUp(self):
+    def setup_method(self):
         """
         Set up a Plugin instance with predefined configuration for testing.
 
@@ -533,7 +551,7 @@ class TestMapPlugin(unittest.TestCase):
             "radius": 2000,
         }
 
-    def tearDown(self):
+    def teardown_method(self):
         """
         Clean up test fixtures after each test to prevent cross-test contamination.
 
@@ -546,16 +564,16 @@ class TestMapPlugin(unittest.TestCase):
         """
         Verify that the plugin_name property returns "map".
         """
-        self.assertEqual(self.plugin.plugin_name, "map")
+        assert self.plugin.plugin_name == "map"
 
     def test_description(self):
         """
         Verifies that the plugin's description contains expected keywords related to map functionality.
         """
         description = self.plugin.description
-        self.assertIn("Map of mesh radio nodes", description)
-        self.assertIn("zoom", description)
-        self.assertIn("size", description)
+        assert "Map of mesh radio nodes" in description
+        assert "zoom" in description
+        assert "size" in description
 
     def test_handle_meshtastic_message(self):
         """
@@ -572,7 +590,7 @@ class TestMapPlugin(unittest.TestCase):
                 longname="Test User",
                 meshnet_name="TestNet",
             )
-            self.assertFalse(result)
+            assert not result
 
         asyncio.run(run_test())
 
@@ -581,14 +599,14 @@ class TestMapPlugin(unittest.TestCase):
         Test that the plugin returns the correct list of Matrix commands.
         """
         commands = self.plugin.get_matrix_commands()
-        self.assertEqual(commands, ["map"])
+        assert commands == ["map"]
 
     def test_get_mesh_commands(self):
         """
         Test that the plugin's get_mesh_commands method returns an empty list.
         """
         commands = self.plugin.get_mesh_commands()
-        self.assertEqual(commands, [])
+        assert commands == []
 
     @patch("mmrelay.matrix_utils.send_image")
     @patch("mmrelay.plugins.map_plugin.get_map")
@@ -642,7 +660,7 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map"
                 )
 
-            self.assertTrue(result)
+            assert result
             mock_get_map.assert_called_once()
             _mock_send_image.assert_called_once_with(
                 mock_matrix_client,
@@ -686,6 +704,8 @@ class TestMapPlugin(unittest.TestCase):
             mock_matrix_client.rooms = {
                 mock_room.room_id: SimpleNamespace(encrypted=True)
             }
+            mock_matrix_client.e2ee_enabled = True
+            mock_matrix_client.olm = object()
             mock_connect_matrix.return_value = mock_matrix_client
             mmrelay.matrix_utils.matrix_client = mock_matrix_client
 
@@ -723,13 +743,13 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map"
                 )
 
-            self.assertTrue(result)
+            assert result
             mock_upload_image.assert_awaited_once()
-            self.assertIs(mock_upload_image.await_args.kwargs["encrypt"], True)
+            assert mock_upload_image.await_args.kwargs["encrypt"] is True
             mock_send_room_image.assert_awaited_once()
-            self.assertEqual(
-                mock_send_room_image.await_args.kwargs["encryption_info"],
-                encryption_info,
+            assert (
+                mock_send_room_image.await_args.kwargs["encryption_info"]
+                == encryption_info
             )
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:example.com", mock_event.event_id, "✅"
@@ -792,11 +812,11 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map zoom=15"
                 )
 
-            self.assertTrue(result)
+            assert result
             # Check that get_map was called with zoom=15
             call_args = mock_get_map.call_args
-            self.assertIsNotNone(call_args, "get_map should have been called")
-            self.assertEqual(call_args[1]["zoom"], 15)
+            assert call_args is not None, "get_map should have been called"
+            assert call_args[1]["zoom"] == 15
 
         asyncio.run(run_test())
 
@@ -855,10 +875,10 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map size=500,400"
                 )
 
-            self.assertTrue(result)
+            assert result
             # Check that get_map was called with correct image_size
             call_args = mock_get_map.call_args
-            self.assertEqual(call_args[1]["image_size"], (500, 400))
+            assert call_args[1]["image_size"] == (500, 400)
 
         asyncio.run(run_test())
 
@@ -882,7 +902,7 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!help"
                 )
 
-            self.assertFalse(result)
+            assert not result
 
         asyncio.run(run_test())
 
@@ -943,10 +963,10 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map zoom=50"
                 )
 
-            self.assertTrue(result)
+            assert result
             # Out-of-range numeric zoom should use configured fallback first.
             call_args = mock_get_map.call_args
-            self.assertEqual(call_args[1]["zoom"], 10)
+            assert call_args[1]["zoom"] == 10
 
         asyncio.run(run_test())
 
@@ -994,8 +1014,8 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map"
                 )
 
-            self.assertTrue(result)
-            self.assertEqual(mock_get_map.call_args.kwargs["zoom"], DEFAULT_MAP_ZOOM)
+            assert result
+            assert mock_get_map.call_args.kwargs["zoom"] == DEFAULT_MAP_ZOOM
 
         asyncio.run(run_test())
 
@@ -1054,10 +1074,10 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map size=2000,1500"
                 )
 
-            self.assertTrue(result)
+            assert result
             # Check that image size was capped at 1000x1000
             call_args = mock_get_map.call_args
-            self.assertEqual(call_args[1]["image_size"], (1000, 1000))
+            assert call_args[1]["image_size"] == (1000, 1000)
 
         asyncio.run(run_test())
 
@@ -1103,7 +1123,7 @@ class TestMapPlugin(unittest.TestCase):
                         mock_room, mock_event, "!map"
                     )
 
-            self.assertTrue(result)
+            assert result
             self.plugin.send_matrix_message.assert_awaited_once()
             mock_get_map.assert_not_called()
             _mock_send_image.assert_not_called()
@@ -1156,8 +1176,8 @@ class TestMapPlugin(unittest.TestCase):
                     mock_room, mock_event, "!map"
                 )
 
-            self.assertTrue(result)
-            self.assertGreaterEqual(mock_matrix_client.room_send.await_count, 1)
+            assert result
+            assert mock_matrix_client.room_send.await_count >= 1
             calls = mock_matrix_client.room_send.call_args_list
             error_call = next(
                 (
@@ -1167,8 +1187,8 @@ class TestMapPlugin(unittest.TestCase):
                 ),
                 None,
             )
-            self.assertIsNotNone(error_call)
-            self.assertEqual(error_call.kwargs["room_id"], mock_room.room_id)
+            assert error_call is not None
+            assert error_call.kwargs["room_id"] == mock_room.room_id
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:example.com", mock_event.event_id, "❌"
             )

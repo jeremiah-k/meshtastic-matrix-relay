@@ -174,7 +174,6 @@ class BasePlugin(ABC):
         super().__init__()
 
         self._stop_event = threading.Event()
-        self._my_node_id: int | None = None
 
         # If plugin_name is provided as a parameter, use it
         if plugin_name is not None:
@@ -566,20 +565,17 @@ class BasePlugin(ABC):
         """
         Return the relay's Meshtastic node ID.
 
-        Caches the ID after the first successful retrieval to avoid repeated connections.
+        Resolve the ID from the current session rather than retaining the ID
+        of a radio that may have been replaced during reconnect.
 
         Returns:
             int: The relay's node ID if available, `None` otherwise.
         """
-        if hasattr(self, "_my_node_id") and self._my_node_id is not None:
-            return self._my_node_id
-
         from mmrelay.meshtastic_utils import connect_meshtastic
 
         meshtastic_client = connect_meshtastic()
         if meshtastic_client and meshtastic_client.myInfo:
-            self._my_node_id = meshtastic_client.myInfo.my_node_num
-            return self._my_node_id
+            return meshtastic_client.myInfo.my_node_num
         return None
 
     def is_direct_message(self, packet: dict[str, Any]) -> bool:

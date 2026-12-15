@@ -3,7 +3,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomSendError
+from aiohttp import ClientConnectionError
+from nio import RoomGetStateEventError, RoomSendError, RoomSendResponse
 
 import mmrelay.matrix_utils
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
@@ -17,18 +18,45 @@ from mmrelay.matrix_utils import (
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 
+def absent_encryption_event(room_id):
+    """Build the room-specific 404 produced by the SDK for absent state."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    return response
+
+
+def confirmed_send(room_id, event_id="$sent", status=200):
+    response = RoomSendResponse(event_id, room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def setup_plain_room(client, room_id):
+    client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+    client.room_get_state_event = AsyncMock(
+        return_value=absent_encryption_event(room_id)
+    )
+    mmrelay.matrix_utils.matrix_client = client
+
+
 @pytest.mark.asyncio
 async def test_send_room_image_raises_on_room_send_error():
     mock_client = MagicMock()
     error_resp = RoomSendError(message="forbidden", status_code="M_FORBIDDEN")
     mock_client.room_send = AsyncMock(return_value=error_resp)
+    setup_plain_room(mock_client, "!room:matrix.org")
 
     mock_upload = MagicMock()
     mock_upload.content_uri = "mxc://example.com/test"
     mock_upload.encryption_info = None
 
-    with pytest.raises(ImageUploadError):
+    with pytest.raises(ImageUploadError, match="forbidden") as exc:
         await send_room_image(mock_client, "!room:matrix.org", mock_upload, "test.png")
+    assert exc.value.upload_response is error_resp
+    assert exc.value.upload_response.status_code == "M_FORBIDDEN"
+    mock_client.room_send.assert_awaited_once()
 
 
 @patch("mmrelay.matrix_utils.io.BytesIO")
@@ -65,7 +93,8 @@ async def test_send_room_image():
     """
     # Use MagicMock to prevent coroutine warnings
     mock_client = MagicMock()
-    mock_client.room_send = AsyncMock()
+    mock_client.room_send = AsyncMock(return_value=confirmed_send("!room:matrix.org"))
+    setup_plain_room(mock_client, "!room:matrix.org")
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
     mock_upload_response.encryption_info = None
@@ -83,6 +112,7 @@ async def test_send_room_image():
     assert content["msgtype"] == "m.image"
     assert content["url"] == "mxc://matrix.org/test123"
     assert content["body"] == "test.png"
+    assert content["info"]["mimetype"] == "image/png"
 
 
 async def test_send_room_image_raises_on_missing_content_uri():
@@ -106,7 +136,8 @@ async def test_send_room_image_with_reply_to_event_id():
     Test that send_room_image includes m.relates_to in-reply-to when reply_to_event_id is provided.
     """
     mock_client = MagicMock()
-    mock_client.room_send = AsyncMock()
+    mock_client.room_send = AsyncMock(return_value=confirmed_send("!room:matrix.org"))
+    setup_plain_room(mock_client, "!room:matrix.org")
     mock_upload_response = MagicMock()
     mock_upload_response.content_uri = "mxc://matrix.org/test123"
     mock_upload_response.encryption_info = None
@@ -127,6 +158,7 @@ async def test_send_room_image_with_reply_to_event_id():
     assert content["msgtype"] == "m.image"
     assert content["url"] == "mxc://matrix.org/test123"
     assert content["body"] == "test.png"
+    assert content["info"]["mimetype"] == "image/png"
     assert content["m.relates_to"] == {"m.in_reply_to": {"event_id": "$event"}}
 
 
@@ -137,6 +169,9 @@ async def test_send_image():
     mock_client = MagicMock()
     mock_client.room_send = AsyncMock()
     mock_client.rooms = {"!room:matrix.org": SimpleNamespace(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=absent_encryption_event("!room:matrix.org")
+    )
     mmrelay.matrix_utils.matrix_client = mock_client
     mock_image = MagicMock()
     mock_upload_response = MagicMock()
@@ -529,8 +564,10 @@ def _encrypted_room_client(upload_result, encryption=None):
     """
     client = MagicMock()
     client.rooms = {"!room:example.org": SimpleNamespace(encrypted=True)}
+    client.e2ee_enabled = True
+    client.olm = object()
     client.upload = AsyncMock(return_value=(upload_result, encryption))
-    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent"))
+    client.room_send = AsyncMock(return_value=confirmed_send("!room:example.org"))
     mmrelay.matrix_utils.matrix_client = client
     return client
 
@@ -542,6 +579,9 @@ def _plain_room_client(upload_result, encryption=None, *, encrypted=False):
     """
     client = _encrypted_room_client(upload_result, encryption)
     client.rooms = {"!room:example.org": SimpleNamespace(encrypted=encrypted)}
+    client.room_get_state_event = AsyncMock(
+        return_value=absent_encryption_event("!room:example.org")
+    )
     return client
 
 
@@ -672,6 +712,7 @@ async def test_send_image_unencrypted_room_keeps_plaintext_url():
     content = client.room_send.await_args.kwargs["content"]
     assert content["url"] == "mxc://example.org/plain"
     assert "file" not in content
+    assert content["info"]["mimetype"] == "image/png"
 
 
 async def test_send_image_unknown_encryption_state_fails_before_upload():
@@ -794,12 +835,11 @@ async def test_send_room_image_encrypted_content_from_response_attribute():
     send_room_image sends `file` content when the upload response carries
     encryption metadata, with no top-level `url`.
     """
-    client = MagicMock()
-    client.room_send = AsyncMock(return_value=SimpleNamespace())
     upload_response = SimpleNamespace(
         content_uri="mxc://example.org/encrypted",
         encryption_info=dict(_ENCRYPTION_INFO),
     )
+    client = _encrypted_room_client(upload_response)
 
     await send_room_image(client, "!room:example.org", upload_response, "location.png")
 
@@ -875,3 +915,192 @@ async def test_send_room_image_refuses_malformed_metadata(metadata):
     with pytest.raises(ImageUploadError):
         await send_room_image(client, "!room:example.org", response)
     client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("state", [None, "wrong_status", "wrong_room", "present"])
+async def test_plaintext_image_requires_confirmed_absence_of_encryption(state):
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/plain"))
+    response = absent_encryption_event("!room:example.org")
+    if state == "wrong_status":
+        response.http_status = 500
+    elif state == "wrong_room":
+        response.room_id = "!other:example.org"
+    elif state == "present":
+        response = SimpleNamespace(content={"algorithm": "m.megolm.v1.aes-sha2"})
+    else:
+        response = None
+    client.room_get_state_event.return_value = response
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("change", ["encrypted", "left", "replaced"])
+async def test_image_encryption_rechecks_client_and_room_after_query(change):
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    client.e2ee_enabled = False
+
+    async def query(*args):
+        if change == "encrypted":
+            client.rooms["!room:example.org"].encrypted = True
+        elif change == "left":
+            client.rooms.clear()
+        else:
+            mmrelay.matrix_utils.matrix_client = MagicMock()
+        return absent_encryption_event("!room:example.org")
+
+    client.room_get_state_event.side_effect = query
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
+
+
+async def test_plaintext_confirmation_wraps_transport_errors():
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    client.room_get_state_event.side_effect = ClientConnectionError(
+        "homeserver disconnected"
+    )
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("enabled, olm", [(False, object()), (True, None)])
+async def test_encrypted_image_requires_working_crypto_before_upload(enabled, olm):
+    client = _encrypted_room_client(
+        SimpleNamespace(content_uri="mxc://example.org/image")
+    )
+    client.e2ee_enabled = enabled
+    client.olm = olm
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
+
+
+async def test_plaintext_image_refuses_encrypted_upload_metadata():
+    client = _plain_room_client(
+        SimpleNamespace(
+            content_uri="mxc://example.org/image", encryption_info=_ENCRYPTION_INFO
+        )
+    )
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        confirmed_send("!other:example.org"),
+        confirmed_send("!room:example.org", event_id=""),
+        confirmed_send("!room:example.org", status=500),
+    ],
+)
+async def test_image_send_requires_delivery_confirmation(response):
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    client.room_send.return_value = response
+    with pytest.raises(ImageUploadError, match="not confirmed"):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_awaited_once()
+
+
+async def test_direct_image_send_refuses_plaintext_in_encrypted_room():
+    client = _encrypted_room_client(None)
+    response = SimpleNamespace(content_uri="mxc://example.org/plain")
+    with pytest.raises(ImageUploadError):
+        await send_room_image(client, "!room:example.org", response)
+    client.room_send.assert_not_awaited()
+
+
+@pytest.mark.parametrize("event_id", ["$", "$bad id", "$bad\n", "$é", "$" + "x" * 255])
+async def test_image_send_rejects_malformed_confirmation_identity(event_id):
+    room_id = "!room:matrix.org"
+    client = MagicMock()
+    setup_plain_room(client, room_id)
+    client.room_send = AsyncMock(return_value=confirmed_send(room_id, event_id))
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    with pytest.raises(ImageUploadError, match="not confirmed"):
+        await send_room_image(client, room_id, response)
+    client.room_send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize(
+    "filename, actual, expected",
+    [
+        ("scan.tif", None, "image/tiff"),
+        ("scan.TIFF", None, "image/tiff"),
+        ("scan.tif", "image/png", "image/png"),
+        ("scan.unknown-mmrelay-format", None, None),
+        ("scan", None, None),
+    ],
+)
+async def test_separate_image_upload_preserves_known_mimetype_only(
+    encrypted, filename, actual, expected
+):
+    room_id = "!room:example.org"
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    if actual is not None:
+        response.image_mimetype = actual
+    if encrypted:
+        client = _encrypted_room_client(None)
+        response.encryption_info = dict(_ENCRYPTION_INFO)
+    else:
+        client = _plain_room_client(None)
+
+    await send_room_image(client, room_id, response, filename)
+
+    content = client.room_send.await_args.kwargs["content"]
+    if expected is None:
+        assert "info" not in content
+    else:
+        assert content["info"] == {"mimetype": expected}
+    assert ("file" in content) is encrypted
+    assert ("url" in content) is not encrypted
+
+
+def test_image_upload_error_keeps_plain_message():
+    error = ImageUploadError("Matrix client unavailable")
+    assert str(error) == "Image upload failed: Matrix client unavailable"
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_image_send_transport_failure_is_unconfirmed(encrypted):
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    client = (
+        _encrypted_room_client(response, dict(_ENCRYPTION_INFO))
+        if encrypted
+        else _plain_room_client(response)
+    )
+    failure = ClientConnectionError("connection lost")
+    client.room_send.side_effect = failure
+
+    with pytest.raises(ImageUploadError, match="not confirmed") as exc:
+        await send_image(client, "!room:example.org", FakePngImage())
+
+    assert exc.value.__cause__ is failure
+    client.upload.assert_awaited_once()
+    client.room_send.assert_awaited_once()
+
+
+async def test_image_upload_transport_failure_stops_before_room_send():
+    client = _plain_room_client(None)
+    client.upload.side_effect = ClientConnectionError("connection lost")
+    with pytest.raises(ImageUploadError, match="connection lost"):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_not_awaited()
+
+
+async def test_image_send_cancellation_propagates():
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    client.room_send.side_effect = asyncio.CancelledError()
+    with pytest.raises(asyncio.CancelledError):
+        await send_image(client, "!room:example.org", FakePngImage())
+    client.room_send.assert_awaited_once()

@@ -52,7 +52,7 @@ container mounts are used. The deployment guides document those cases.
 ## Developer documentation
 
 - **[Constants Reference](dev/CONSTANTS.md)** — internal configuration constants
-- **[Testing Guide](dev/TESTING_GUIDE.md)** — project testing patterns and ownership
+- **[Testing Guide](dev/TESTING_GUIDE.md)** — project testing patterns, ownership, and MEDRE Hardware Lab validation for large changes
 - **[Windows Installer Build Guide](dev/INNO_SETUP_GUIDE.md)** — installer maintenance
 - **[BLE Compatibility Notes](dev/BLE_DUAL_LIBRARY_COMPATIBILITY.md)** — BLE library compatibility design
 - **[Historical Matrix Compatibility Plan](dev/MATRIX_DUAL_LIBRARY_COMPATIBILITY_PLAN.md)** — prior dual-provider design (not a 1.5 installation procedure)
