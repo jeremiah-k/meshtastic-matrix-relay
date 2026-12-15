@@ -164,3 +164,67 @@ def test_installed_mindroom_nio_exposes_mmrelay_e2ee_contract() -> None:
     )  # nosec B603
 
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_installed_mindroom_nio_parses_attachment_room_state_evidence() -> None:
+    """A real SDK, not the in-process nio mock, must supply the HTTP evidence."""
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import (
+            AsyncClient, RoomGetStateEventError, RoomGetStateEventResponse,
+            RoomSendResponse,
+        )
+
+        assert version("mindroom-nio") == {expected_version!r}
+        room_id = "!room:example.org"
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                for status in (404, 403, 500):
+                    transport = SimpleNamespace(
+                        status=status, content_type="application/json",
+                        content_disposition=None,
+                        json=AsyncMock(return_value={{
+                            "errcode": "M_NOT_FOUND", "error": "not found",
+                        }}),
+                    )
+                    result = await client.create_matrix_response(
+                        RoomGetStateEventResponse, transport,
+                        ("m.room.encryption", "", room_id),
+                    )
+                    assert isinstance(result, RoomGetStateEventError), result
+                    assert result.room_id == room_id
+                    assert result.status_code == "M_NOT_FOUND"
+                    assert result.http_status == status
+                    assert result.transport_response is transport
+
+                transport = SimpleNamespace(
+                    status=200, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{"event_id": "$image"}}),
+                )
+                result = await client.create_matrix_response(
+                    RoomSendResponse, transport, (room_id,),
+                )
+                assert isinstance(result, RoomSendResponse), result
+                assert result.room_id == room_id and result.event_id == "$image"
+                assert result.transport_response.status == 200
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout
