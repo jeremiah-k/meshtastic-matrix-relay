@@ -147,6 +147,8 @@ async def test_channel_less_native_ref_is_accepted_for_lxmf_peer_events(
     context = content["medre"]["metadata"]["bridge_context"]
     source = context["source"]
     peer_hash = "ae227771e9e097e1d64206472bad5bf1"
+    source.pop("native_facts", None)
+    source["platform"] = "lxmf"
     source["adapter"] = "lxmf0"
     source["channel"] = peer_hash
     source["native_ref"] = {
@@ -170,6 +172,22 @@ async def test_channel_less_native_ref_is_accepted_for_lxmf_peer_events(
     assert metadata.source_adapter == "lxmf0"
     assert metadata.source_channel == peer_hash
     assert metadata.sender_id == source["sender_id"]
+
+
+async def test_channel_less_radio_claim_is_rejected(peer_content):
+    content = deepcopy(peer_content)
+    source = content["medre"]["metadata"]["bridge_context"]["source"]
+    source["native_ref"]["native_channel_id"] = None
+    content["medre"]["envelope"]["source_native_ref"] = source["native_ref"]
+    assert (
+        trusted_peer_metadata(
+            canonical(content),
+            PEER,
+            SELF,
+            load_peer_relays({"matrix": {"trusted_relays": [PEER]}}),
+        )
+        is None
+    )
 
 
 async def test_native_ref_channel_mismatch_is_still_rejected(peer_content):
