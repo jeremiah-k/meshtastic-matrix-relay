@@ -736,8 +736,10 @@ def on_meshtastic_message(packet: dict[str, Any], interface: Any) -> None:
 
     # Log that we received a message (without the full packet details)
     if decoded and isinstance(decoded, dict) and decoded.get("text"):
-        if packet.get("to") in (None, BROADCAST_NUM):
+        if packet.get("to") == BROADCAST_NUM:
             facade.logger.info(f"Received Meshtastic message: {decoded.get('text')}")
+        elif packet.get("to") is None:
+            facade.logger.info("Received Meshtastic message (recipient unknown)")
         else:
             facade.logger.info("Received Meshtastic direct message")
     else:
