@@ -1,6 +1,7 @@
 import base64
 import binascii
 import io
+import mimetypes
 import os
 from types import SimpleNamespace
 from typing import Any, cast
@@ -111,14 +112,10 @@ async def upload_image(
         return response
 
 
-def _image_mimetype(filename: str) -> str:
-    """
-    Return the image MIME type implied by a filename, defaulting to PNG.
-    """
-    image_format = os.path.splitext(filename)[1][1:].upper() or "PNG"
-    if image_format == "JPG":
-        image_format = "JPEG"
-    return facade._MIME_TYPE_MAP.get(image_format, "image/png")
+def _image_mimetype(filename: str) -> str | None:
+    """Infer a separately uploaded image's MIME type without inventing a format."""
+    mimetype, _encoding = mimetypes.guess_type(filename)
+    return mimetype
 
 
 def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
@@ -289,15 +286,15 @@ async def send_room_image(
                 "msgtype": "m.image",
                 "body": filename,
                 "file": {**encryption_info, "url": content_uri},
-                "info": {"mimetype": mimetype},
             }
         else:
             content = {
                 "msgtype": "m.image",
                 "url": content_uri,
                 "body": filename,
-                "info": {"mimetype": mimetype},
             }
+        if mimetype is not None:
+            content["info"] = {"mimetype": mimetype}
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
         send_response = await client.room_send(

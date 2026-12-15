@@ -1029,3 +1029,38 @@ async def test_image_send_rejects_malformed_confirmation_identity(event_id):
     with pytest.raises(ImageUploadError, match="not confirmed"):
         await send_room_image(client, room_id, response)
     client.room_send.assert_awaited_once()
+
+
+@pytest.mark.parametrize("encrypted", [False, True])
+@pytest.mark.parametrize(
+    "filename, actual, expected",
+    [
+        ("scan.tif", None, "image/tiff"),
+        ("scan.TIFF", None, "image/tiff"),
+        ("scan.tif", "image/png", "image/png"),
+        ("scan.unknown-mmrelay-format", None, None),
+        ("scan", None, None),
+    ],
+)
+async def test_separate_image_upload_preserves_known_mimetype_only(
+    encrypted, filename, actual, expected
+):
+    room_id = "!room:example.org"
+    response = SimpleNamespace(content_uri="mxc://example.org/image")
+    if actual is not None:
+        response.image_mimetype = actual
+    if encrypted:
+        client = _encrypted_room_client(None)
+        response.encryption_info = dict(_ENCRYPTION_INFO)
+    else:
+        client = _plain_room_client(None)
+
+    await send_room_image(client, room_id, response, filename)
+
+    content = client.room_send.await_args.kwargs["content"]
+    if expected is None:
+        assert "info" not in content
+    else:
+        assert content["info"] == {"mimetype": expected}
+    assert ("file" in content) is encrypted
+    assert ("url" in content) is not encrypted
