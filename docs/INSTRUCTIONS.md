@@ -71,6 +71,38 @@ The sample configuration enables E2EE by default; consult the
 requirements. See the [Windows Guide](WINDOWS.md) for the optional Windows
 installer, platform limitations, and default data location.
 
+### Optional: Cairo map rendering
+
+The `!map` plugin renders maps with Cairo when the optional `pycairo` package
+is available, and falls back to Pillow automatically otherwise. Installing
+Cairo is not required; without it, maps render normally.
+
+To enable it for a native install, add the system Cairo headers and the
+`pycairo` Python package, then restart MMRelay:
+
+```bash
+sudo apt install build-essential libcairo2-dev pkg-config python3-dev
+```
+
+Install development headers matching the Python interpreter used by MMRelay
+if it differs from the system Python.
+
+For a virtual environment, activate it and run `pip install pycairo` (or
+`uv pip install pycairo`). For pipx, use `pipx inject mmrelay pycairo`. For
+`uv tool install`, reinstall while retaining the original package source,
+version constraints, extras and any other `--with` requirements. For example:
+
+```bash
+# Plaintext-only installation
+uv tool install --with pycairo mmrelay
+# Installation with encryption support
+uv tool install --with pycairo 'mmrelay[e2e]'
+```
+
+Do not replace an encrypted installation with the plaintext-only request.
+The Docker image already includes Cairo and its runtime library, so no extra
+steps are needed there.
+
 ### Development environment (uv)
 
 For source changes and tests, use the committed lockfile rather than a tool

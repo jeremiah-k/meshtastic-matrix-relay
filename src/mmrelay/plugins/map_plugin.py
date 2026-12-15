@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import re
+import sys
 from typing import TYPE_CHECKING, Any, cast
 
 import s2sphere
@@ -216,7 +217,7 @@ class TextLabel(staticmaps.Object):  # type: ignore[misc]
         """
         Render the label as a balloon with a tail and centered text using a Cairo renderer.
 
-        Draws a white rounded balloon with a red outline and black text positioned at this object's latitude/longitude (as provided by latlng()) using the supplied Cairo renderer. If the module-level Cairo binding is unavailable, this method performs no drawing.
+        Draws a balloon filled and outlined with the MAP_LABEL_* colors and text in MAP_LABEL_TEXT_COLOR, positioned at this object's latitude/longitude (as provided by latlng()) using the supplied Cairo renderer. If the module-level Cairo binding is unavailable, this method performs no drawing.
 
         Parameters:
             renderer (staticmaps.CairoRenderer): Cairo renderer used to transform geographic coordinates to pixels and to perform all drawing operations.
@@ -343,6 +344,8 @@ def get_map(
 
     Returns:
         PIL.Image.Image: Pillow Image containing the rendered map with markers and any precision circles.
+
+    The map is rendered with Cairo when the optional pycairo binding is importable, and with Pillow otherwise; Cairo failures fall back to Pillow automatically.
     """
     context = staticmaps.Context()
     context.set_tile_provider(staticmaps.tile_provider_OSM)
@@ -389,14 +392,75 @@ def get_map(
             TextLabel(radio, str(location["label"]), font_size=MAP_LABEL_FONT_SIZE)
         )
 
-    # render non-anti-aliased png
-    if image_size:
-        image = context.render_pillow(image_size[0], image_size[1])
-    else:
-        image = context.render_pillow(1000, 1000)
+    return _render_map_image(
+        context,
+        image_size[0] if image_size else 1000,
+        image_size[1] if image_size else 1000,
+    )
 
+
+def _cairo_surface_to_pillow(surface: Any) -> PILImage.Image:
+    """
+    Convert a rendered cairo ARGB32 image surface to a PIL RGBA image in memory.
+
+    Parameters:
+        surface (Any): cairo.ImageSurface produced by the staticmaps Cairo renderer.
+
+    Returns:
+        PIL.Image.Image: RGBA copy of the surface contents; the surface is released after conversion.
+    """
+    try:
+        width, height = int(surface.get_width()), int(surface.get_height())
+        surface.flush()
+        # ARGB32 uses premultiplied alpha in native byte order. Decode into
+        # Pillow's premultiplied RGBa mode, then recover straight RGBA. The
+        # explicit copy keeps the image independent of the Cairo surface.
+        raw_mode = "BGRa" if sys.byteorder == "little" else "aRGB"
+        return PILImage.frombytes(
+            "RGBa",
+            (width, height),
+            bytes(surface.get_data()),
+            "raw",
+            raw_mode,
+            int(surface.get_stride()),
+            1,
+        ).convert("RGBA")
+    finally:
+        surface.finish()
+
+
+def _render_map_image(
+    context: staticmaps.Context, width: int, height: int
+) -> PILImage.Image:
+    """
+    Render a prepared staticmaps context, preferring Cairo and falling back to Pillow.
+
+    Cairo rendering requires the optional pycairo binding; when it is missing, or
+    when Cairo rendering or the surface conversion fails, the Pillow renderer
+    produces the image instead.
+
+    Parameters:
+        context (staticmaps.Context): Context with tile provider, center/zoom, and objects already set.
+        width (int): Output image width in pixels.
+        height (int): Output image height in pixels.
+
+    Returns:
+        PIL.Image.Image: The rendered map.
+    """
+    if cairo is not None:
+        try:
+            surface = context.render_cairo(width, height)
+            return _cairo_surface_to_pillow(surface)
+        except Exception as exc:
+            logger.warning(
+                "Cairo map rendering failed (%s); falling back to Pillow",
+                exc,
+            )
+    else:
+        logger.debug("Cairo module not available; rendering map with Pillow")
+    # render non-anti-aliased png
     # staticmaps is untyped but returns PIL images in practice; cast for type checker.
-    return cast(PILImage.Image, image)
+    return cast(PILImage.Image, context.render_pillow(width, height))
 
 
 class Plugin(BasePlugin):

@@ -92,6 +92,11 @@ Both use the same base `docker-compose.yaml` file. The difference is whether an 
 
 If the Quick Start above doesn't work for your setup, choose from these alternatives:
 
+The image includes Cairo and a DejaVu font, so the `!map` plugin renders with
+Cairo out of the box. Native installs can add Cairo manually; see the
+[Instructions guide](INSTRUCTIONS.md#optional-cairo-map-rendering). Without
+Cairo, map rendering falls back to Pillow automatically.
+
 ### Prebuilt Images with Make
 
 If you've cloned the repository locally, use the convenient Make commands:
