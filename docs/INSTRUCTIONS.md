@@ -81,12 +81,25 @@ To enable it for a native install, add the system Cairo headers and the
 `pycairo` Python package, then restart MMRelay:
 
 ```bash
-sudo apt install libcairo2-dev pkg-config
+sudo apt install build-essential libcairo2-dev pkg-config python3-dev
 ```
+
+Install development headers matching the Python interpreter used by MMRelay
+if it differs from the system Python.
 
 For a virtual environment, activate it and run `pip install pycairo` (or
 `uv pip install pycairo`). For pipx, use `pipx inject mmrelay pycairo`. For
-`uv tool install`, reinstall with `uv tool install --with pycairo mmrelay`.
+`uv tool install`, reinstall while retaining the original package source,
+version constraints, extras and any other `--with` requirements. For example:
+
+```bash
+# Plaintext-only installation
+uv tool install --with pycairo mmrelay
+# Installation with encryption support
+uv tool install --with pycairo 'mmrelay[e2e]'
+```
+
+Do not replace an encrypted installation with the plaintext-only request.
 The Docker image already includes Cairo and its runtime library, so no extra
 steps are needed there.
 
