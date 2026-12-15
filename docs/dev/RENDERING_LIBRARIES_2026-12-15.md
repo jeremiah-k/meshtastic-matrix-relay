@@ -1,7 +1,9 @@
 # Rendering library survey (2026-12-15)
 
 Read-only survey of MMRelay's map, telemetry graph, QR, and attachment image
-stack. No dependencies were changed.
+stack. No dependencies were changed by this survey. The table records the
+pre-Cairo baseline; the separate optional Cairo candidate is not part of the
+pinned stack.
 
 ## Current stack
 
@@ -21,7 +23,7 @@ stack. No dependencies were changed.
 - Keep py-staticmaps for now. Its maintenance is thin (single maintainer, sdist-only, 6 open issues / 2 open PRs), but the used surface is small and stable.
 - Its weakest transitive dependency is s2sphere: last release 2017, archived upstream, still depends on the Python-2 `future` shim. MMRelay's direct use is limited to map labels/bounds.
 - [komoot/staticmap](https://pypi.org/project/staticmap/) is quieter and has fewer features (no circles/custom objects), so it is not a replacement win. Contextily/rasterio-style basemaps are too heavy.
-- Contingency if py-staticmaps or s2sphere breaks: an in-repo tile renderer (requests + Pillow + Web Mercator math), roughly 150 lines. Do not add pycairo: it requires system cairo and headers and has no manylinux wheels; the existing cairo/SVG branches are unused by MMRelay.
+- Contingency if py-staticmaps or s2sphere breaks: an in-repo tile renderer (requests + Pillow + Web Mercator math), roughly 150 lines. Avoid making pycairo a required Python dependency: it requires system Cairo and headers. The separate optional Cairo candidate exercises the existing renderer while retaining Pillow fallback; qualify its Docker and native installation paths before adoption.
 
 ### Charts
 
@@ -42,7 +44,7 @@ stack. No dependencies were changed.
 ## Recommendations
 
 1. No wholesale library swap; current choices are the dependency-light, pip-installable options for this workload.
-2. Optional cleanup in map rendering: delete the unused cairo/SVG code paths and their guarded imports.
+2. Evaluate the optional Cairo candidate independently. Keep Pillow fallback and do not delete the Cairo implementation while that candidate is under review; revisit unused SVG paths separately.
 3. Optional startup improvement: lazy-import matplotlib in the telemetry plugin.
 4. Keep Pillow on the quarterly security train; treat s2sphere and py-staticmaps as the map stack's fragility points and revisit an in-repo tile renderer if they break on a future Python.
 
