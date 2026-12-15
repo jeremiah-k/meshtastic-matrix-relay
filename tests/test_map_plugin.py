@@ -12,10 +12,12 @@ Tests the map generation plugin including:
 
 import asyncio
 import os
+import subprocess  # nosec B404 - runs a static conversion driver, not untrusted input
 import sys
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import ANY, AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
@@ -24,6 +26,7 @@ import s2sphere
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import mmrelay.matrix_utils
+import mmrelay.plugins.map_plugin
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.matrix_utils import (
     ImageUploadError,
@@ -35,6 +38,7 @@ from mmrelay.plugins.map_plugin import (
     DEFAULT_MAP_ZOOM,
     Plugin,
     TextLabel,
+    _cairo_surface_to_pillow,
     get_map,
     precision_bits_to_meters,
 )
@@ -171,6 +175,7 @@ class TestGetMap(unittest.TestCase):
             {"lat": 37.7849, "lon": -122.4094, "label": "Oakland"},
         ]
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_default_params(self, mock_context_class):
         """
@@ -187,6 +192,7 @@ class TestGetMap(unittest.TestCase):
         self.assertEqual(mock_context.add_object.call_count, 3)
         mock_context.render_pillow.assert_called_once_with(1000, 1000)
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_custom_params(self, mock_context_class):
         """
@@ -206,6 +212,173 @@ class TestGetMap(unittest.TestCase):
 
         mock_context.set_zoom.assert_called_once_with(10)
         mock_context.render_pillow.assert_called_once_with(800, 600)
+
+
+class TestGetMapCairoRendering(unittest.TestCase):
+    """Test cases for Cairo-first map rendering with automatic Pillow fallback."""
+
+    def setUp(self):
+        """
+        Initialize a single labeled location for rendering tests.
+        """
+        self.test_locations = [
+            {"lat": TEST_LAT_SF, "lon": TEST_LON_SF, "label": "SF"},
+        ]
+
+    @patch("mmrelay.plugins.map_plugin._cairo_surface_to_pillow")
+    @patch("mmrelay.plugins.map_plugin.cairo", MagicMock())
+    @patch("staticmaps.Context")
+    def test_get_map_renders_with_cairo_when_available(
+        self, mock_context_class, mock_surface_to_pillow
+    ):
+        """
+        Test that get_map renders through Cairo and converts the surface when pycairo is importable.
+        """
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_surface = MagicMock()
+        mock_context.render_cairo.return_value = mock_surface
+        mock_image = MagicMock()
+        mock_surface_to_pillow.return_value = mock_image
+
+        result = get_map(self.test_locations, zoom=12, image_size=(640, 480))
+
+        self.assertIs(result, mock_image)
+        mock_context.render_cairo.assert_called_once_with(640, 480)
+        mock_surface_to_pillow.assert_called_once_with(mock_surface)
+        mock_context.render_pillow.assert_not_called()
+
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_falls_back_to_pillow_without_cairo(self, mock_context_class):
+        """
+        Test that get_map skips Cairo and renders with Pillow when pycairo is missing.
+        """
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_image = MagicMock()
+        mock_context.render_pillow.return_value = mock_image
+
+        result = get_map(self.test_locations, image_size=(500, 400))
+
+        self.assertIs(result, mock_image)
+        mock_context.render_cairo.assert_not_called()
+        mock_context.render_pillow.assert_called_once_with(500, 400)
+
+    @patch("mmrelay.plugins.map_plugin.cairo", MagicMock())
+    @patch("staticmaps.Context")
+    def test_get_map_falls_back_to_pillow_when_cairo_render_raises(
+        self, mock_context_class
+    ):
+        """
+        Test that get_map falls back to Pillow and logs a warning when Cairo rendering raises.
+        """
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_cairo.side_effect = RuntimeError("cairo exploded")
+        mock_image = MagicMock()
+        mock_context.render_pillow.return_value = mock_image
+
+        with self.assertLogs("mmrelay.plugins.map_plugin", level="WARNING") as logs:
+            result = get_map(self.test_locations, image_size=(500, 400))
+
+        self.assertIs(result, mock_image)
+        mock_context.render_pillow.assert_called_once_with(500, 400)
+        self.assertTrue(
+            any("falling back to Pillow" in message for message in logs.output)
+        )
+
+    @patch("mmrelay.plugins.map_plugin.cairo", MagicMock())
+    @patch("mmrelay.plugins.map_plugin._cairo_surface_to_pillow")
+    @patch("staticmaps.Context")
+    def test_get_map_falls_back_to_pillow_when_surface_conversion_raises(
+        self, mock_context_class, mock_surface_to_pillow
+    ):
+        """
+        Test that get_map falls back to Pillow and logs a warning when the Cairo surface cannot be converted.
+        """
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_surface_to_pillow.side_effect = ValueError("bad surface")
+        mock_image = MagicMock()
+        mock_context.render_pillow.return_value = mock_image
+
+        with self.assertLogs("mmrelay.plugins.map_plugin", level="WARNING") as logs:
+            result = get_map(self.test_locations, image_size=(500, 400))
+
+        self.assertIs(result, mock_image)
+        mock_context.render_pillow.assert_called_once_with(500, 400)
+        self.assertTrue(
+            any("falling back to Pillow" in message for message in logs.output)
+        )
+
+    def test_cairo_surface_conversion_passes_native_byte_order_to_pillow(self):
+        """
+        Test that _cairo_surface_to_pillow hands the surface to Pillow as RGBA with the platform's raw byte order, flushing before the read and finishing after.
+
+        Uses a mocked surface and a mocked PIL module so the contract is pinned deterministically in environments without pycairo.
+        """
+        mock_surface = MagicMock()
+        mock_surface.get_width.return_value = 7
+        mock_surface.get_height.return_value = 4
+        mock_surface.get_stride.return_value = 32
+        mock_surface.get_data.return_value = b"\x00" * (32 * 4)
+
+        with patch("mmrelay.plugins.map_plugin.PILImage") as mock_pil:
+            image = _cairo_surface_to_pillow(mock_surface)
+
+        raw_mode = "BGRA" if sys.byteorder == "little" else "ARGB"
+        mock_pil.frombuffer.assert_called_once_with(
+            "RGBA", (7, 4), ANY, "raw", raw_mode, 32, 1
+        )
+        self.assertIs(image, mock_pil.frombuffer.return_value)
+        calls = [name for name, _args, _kwargs in mock_surface.mock_calls]
+        self.assertIn("flush", calls)
+        self.assertIn("finish", calls)
+        self.assertLess(calls.index("flush"), calls.index("finish"))
+
+    def test_cairo_surface_to_pillow_preserves_pixels(self):
+        """
+        Test that _cairo_surface_to_pillow converts an ARGB32 surface into an RGBA PIL image with matching pixels.
+
+        Runs the conversion in a clean interpreter so real Pillow and real
+        pycairo perform the work, bypassing the suite's global PIL mock.
+        Skipped when pycairo is unavailable.
+        """
+        if mmrelay.plugins.map_plugin.cairo is None:
+            self.skipTest("pycairo not installed")
+        src_dir = str(Path(__file__).resolve().parent.parent / "src")
+        driver = "\n".join(
+            [
+                "import sys",
+                f"sys.path.insert(0, {src_dir!r})",
+                "import cairo",
+                "from mmrelay.plugins.map_plugin import _cairo_surface_to_pillow",
+                "surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 2, 1)",
+                "context = cairo.Context(surface)",
+                "context.set_source_rgba(1, 0, 0, 1)",
+                "context.rectangle(0, 0, 1, 1)",
+                "context.fill()",
+                "context.set_source_rgba(0, 1, 0, 1)",
+                "context.rectangle(1, 0, 1, 1)",
+                "context.fill()",
+                "image = _cairo_surface_to_pillow(surface)",
+                "assert image.size == (2, 1), image.size",
+                "assert image.mode == 'RGBA', image.mode",
+                "assert image.getpixel((0, 0)) == (255, 0, 0, 255), image.getpixel((0, 0))",
+                "assert image.getpixel((1, 0)) == (0, 255, 0, 255), image.getpixel((1, 0))",
+            ]
+        )
+        result = subprocess.run(  # nosec B603 - driver text is a static string
+            [sys.executable, "-c", driver],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        self.assertEqual(
+            result.returncode, 0, f"conversion driver failed:\n{result.stderr}"
+        )
 
 
 class TestImageUploadAndSend(unittest.TestCase):
@@ -1004,6 +1177,7 @@ class TestPrecisionBitsToMeters(unittest.TestCase):
 
 
 class TestGetMapEdgeCases(unittest.TestCase):
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_no_valid_locations(self, mock_context_class):
         mock_context = MagicMock()
@@ -1014,6 +1188,7 @@ class TestGetMapEdgeCases(unittest.TestCase):
 
         mock_context.set_center.assert_not_called()
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_empty_locations(self, mock_context_class):
         mock_context = MagicMock()
@@ -1025,6 +1200,7 @@ class TestGetMapEdgeCases(unittest.TestCase):
         mock_context.set_center.assert_not_called()
         mock_context.render_pillow.assert_called_once_with(1000, 1000)
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_precision_bits_non_numeric(self, mock_context_class):
         mock_context = MagicMock()
@@ -1044,6 +1220,7 @@ class TestGetMapEdgeCases(unittest.TestCase):
 
         mock_context.add_object.assert_called_once()
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_precision_bits_zero(self, mock_context_class):
         mock_context = MagicMock()
@@ -1056,6 +1233,7 @@ class TestGetMapEdgeCases(unittest.TestCase):
 
         mock_context.add_object.assert_called_once()
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_with_custom_zoom(self, mock_context_class):
         mock_context = MagicMock()
@@ -1066,6 +1244,7 @@ class TestGetMapEdgeCases(unittest.TestCase):
 
         mock_context.set_zoom.assert_called_once_with(15)
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
     @patch("staticmaps.Context")
     def test_get_map_with_custom_image_size(self, mock_context_class):
         mock_context = MagicMock()
