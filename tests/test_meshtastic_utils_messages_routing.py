@@ -855,7 +855,11 @@ def test_message_logging_respects_direct_message_privacy(recipient, full_packets
     config["logging"] = {"debug": {"full_packets": full_packets}}
     _set_globals(config)
     packet = _base_packet()
-    packet["to"] = recipient
+    if recipient is None:
+        packet.pop("to", None)
+        packet["toId"] = "!000003e7"
+    else:
+        packet["to"] = recipient
     packet["decoded"]["text"] = "private-body-marker"
 
     with _patch_message_deps() as (logger, _relay):
@@ -863,7 +867,7 @@ def test_message_logging_respects_direct_message_privacy(recipient, full_packets
 
     assert logger is not None
     assert ("private-body-marker" in repr(logger.method_calls)) == (
-        full_packets or recipient in (BROADCAST_NUM, None)
+        full_packets or recipient == BROADCAST_NUM
     )
     if full_packets:
         logger.debug.assert_any_call("Full packet: %s", packet)
