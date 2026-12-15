@@ -804,6 +804,27 @@ Before merge, confirm:
 - Shutdown/cleanup paths are covered where background tasks or worker executors are involved.
 - Targeted integration tests were run locally (plus targeted lint/type checks).
 
+### MEDRE Hardware Lab validation
+
+For large or cross-cutting changes, validate the branch with the
+[MEDRE Hardware Lab](https://github.com/jeremiah-k/medre-hardware-lab) before
+merging. Treat this as expected for changes touching Meshtastic radio handling,
+Matrix room/media/E2EE delivery, plugin rendering/attachments, or reconnect and
+queue behavior; it is also recommended for broad refactors. The lab runs real
+`meshtasticd` nodes and Matrix/Synapse instances (including plaintext and
+encrypted rooms) in Docker, so it catches protocol, rendering, and delivery
+regressions that mocked tests cannot.
+
+Typical validation:
+
+1. Bring up the normal profile in the lab checkout (`lab/up.sh --normal`).
+2. Run the relevant scenarios with `lab/run-scenarios.sh`, at minimum the
+   `normal-*` suite for broad relay changes. Add or extend a scenario when a
+   change introduces new plugin, attachment, or wire behavior.
+3. Include the scenarios run and the result/evidence log paths in the PR.
+
+Small, isolated changes still only need targeted tests plus lint and type checks.
+
 ## Matrix Facade Testing
 
 The `mmrelay.matrix_utils` module serves as a facade that re-exports functions from decomposed submodules under `mmrelay.matrix/`. Tests for Matrix behavior must follow these rules to stay compatible with the facade architecture.

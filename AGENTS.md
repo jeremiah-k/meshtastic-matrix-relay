@@ -30,6 +30,7 @@
 - **Test Organization**: Use Arrange-Act-Assert pattern, descriptive test names, independent tests
 - **Mock Patterns**: Mock external dependencies, not internal logic; use proper patch paths
 - **Coverage**: Run tests with `pytest --cov=src/mmrelay --cov-report=term-missing --tb=short` and ensure no warnings
+- **Large/cross-cutting changes**: validate with the [MEDRE Hardware Lab](https://github.com/jeremiah-k/medre-hardware-lab) before merging — see the Testing Guide section "MEDRE Hardware Lab validation"; targeted tests alone are not enough for radio, Matrix media/E2EE, or plugin attachment behavior
 
 ## Inno Setup Guidelines (from INNO_SETUP_GUIDE.md)
 
