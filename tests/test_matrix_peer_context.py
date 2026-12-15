@@ -137,6 +137,57 @@ async def test_conflicting_provenance_never_becomes_trusted(peer_content, field,
     )
 
 
+async def test_channel_less_native_ref_is_accepted_for_lxmf_peer_events(
+    peer_content,
+):
+    """LXMF has no channel concept: native_channel_id is None while the
+    source channel carries the peer route key."""
+    content = deepcopy(peer_content)
+    envelope = content["medre"]["envelope"]
+    context = content["medre"]["metadata"]["bridge_context"]
+    source = context["source"]
+    peer_hash = "ae227771e9e097e1d64206472bad5bf1"
+    source["adapter"] = "lxmf0"
+    source["channel"] = peer_hash
+    source["native_ref"] = {
+        "adapter": "lxmf0",
+        "native_channel_id": None,
+        "native_message_id": "0404b1632f490fab2add39254a72a888126dd2ff1983ac9df817c03dcd3c7fb3",
+        "native_thread_id": None,
+    }
+    envelope["source_adapter"] = "lxmf0"
+    envelope["source_channel"] = peer_hash
+    envelope["source_native_ref"] = source["native_ref"]
+
+    metadata = trusted_peer_metadata(
+        canonical(content),
+        PEER,
+        SELF,
+        load_peer_relays({"matrix": {"trusted_relays": [PEER]}}),
+    )
+
+    assert metadata is not None
+    assert metadata.source_adapter == "lxmf0"
+    assert metadata.source_channel == peer_hash
+    assert metadata.sender_id == source["sender_id"]
+
+
+async def test_native_ref_channel_mismatch_is_still_rejected(peer_content):
+    content = deepcopy(peer_content)
+    source = content["medre"]["metadata"]["bridge_context"]["source"]
+    source["native_ref"]["native_channel_id"] = "unrelated"
+    content["medre"]["envelope"]["source_native_ref"] = source["native_ref"]
+    assert (
+        trusted_peer_metadata(
+            canonical(content),
+            PEER,
+            SELF,
+            load_peer_relays({"matrix": {"trusted_relays": [PEER]}}),
+        )
+        is None
+    )
+
+
 @pytest.mark.parametrize("key", ["🔥", "❤️", "👍🏽"])
 async def test_radio_reaction_carries_exact_key_and_packet_zero(key):
     content = await render_matrix_relay_content(
