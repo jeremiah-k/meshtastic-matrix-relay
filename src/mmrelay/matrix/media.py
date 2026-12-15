@@ -27,7 +27,10 @@ __all__ = [
     "send_image",
 ]
 
-_MEDIA_COMM_EXCEPTIONS = (*facade.NIO_COMM_EXCEPTIONS, ClientError)
+_MEDIA_COMM_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    *facade.NIO_COMM_EXCEPTIONS,
+    ClientError,
+)
 
 
 class ImageUploadError(RuntimeError):
@@ -49,7 +52,11 @@ class ImageUploadError(RuntimeError):
                 `upload_response`.
 
         """
-        message = getattr(upload_response, "message", "Unknown error")
+        message = (
+            upload_response
+            if isinstance(upload_response, str)
+            else getattr(upload_response, "message", "Unknown error")
+        )
         super().__init__(f"Image upload failed: {message}")
         self.upload_response = upload_response
 
@@ -101,7 +108,7 @@ async def upload_image(
             filesize=len(image_data),
             encrypt=encrypt,
         )
-    except facade.NIO_COMM_EXCEPTIONS as e:
+    except _MEDIA_COMM_EXCEPTIONS as e:
         facade.logger.exception("Image upload failed due to a network error")
         return SimpleNamespace(message=str(e), status_code=None)
     else:
@@ -297,11 +304,16 @@ async def send_room_image(
             content["info"] = {"mimetype": mimetype}
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
-        send_response = await client.room_send(
-            room_id=room_id,
-            message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
-            content=content,
-        )
+        try:
+            send_response = await client.room_send(
+                room_id=room_id,
+                message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
+                content=content,
+            )
+        except _MEDIA_COMM_EXCEPTIONS as exc:
+            # A transport failure cannot establish whether the send reached
+            # the server. Never turn it into a refusal or retry it here.
+            raise ImageUploadError("Image delivery was not confirmed") from exc
         http_status = getattr(
             getattr(send_response, "transport_response", None), "status", None
         )
