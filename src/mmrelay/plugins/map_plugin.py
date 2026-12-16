@@ -370,6 +370,8 @@ def get_map(
         avg_lon = sum(lon for _, lon, _ in valid_locations) / len(valid_locations)
         context.set_center(staticmaps.create_latlng(avg_lat, avg_lon))
 
+    circles: list[Any] = []
+    labels: list[TextLabel] = []
     for lat, lon, location in valid_locations:
         radio = staticmaps.create_latlng(lat, lon)
         precision_bits = location.get("precisionBits")
@@ -380,17 +382,24 @@ def get_map(
             except (TypeError, ValueError):
                 precision_radius_m = None
         if precision_radius_m is not None and circle_cls and color_cls:
-            context.add_object(
+            # staticmaps.Circle expects its radius in kilometers.
+            circles.append(
                 circle_cls(
                     radio,
-                    precision_radius_m,
+                    precision_radius_m / 1000.0,
                     fill_color=color_cls(0, 0, 0, 48),
                     color=color_cls(0, 0, 0, 64),
                 )
             )
-        context.add_object(
+        labels.append(
             TextLabel(radio, str(location["label"]), font_size=MAP_LABEL_FONT_SIZE)
         )
+
+    # Draw precision circles beneath labels so fills cannot obscure node text.
+    for circle in circles:
+        context.add_object(circle)
+    for label in labels:
+        context.add_object(label)
 
     return _render_map_image(
         context,

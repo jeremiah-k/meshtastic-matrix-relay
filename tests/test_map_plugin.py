@@ -223,6 +223,89 @@ class TestGetMap:
         mock_context.set_zoom.assert_called_once_with(10)
         mock_context.render_pillow.assert_called_once_with(800, 600)
 
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_precision_circle_radius_uses_kilometers(self, mock_context_class):
+        """Precision circles pass a radius in kilometers to staticmaps.Circle."""
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_pillow.return_value = MagicMock()
+
+        with patch("staticmaps.Circle") as mock_circle_cls:
+            get_map(
+                [
+                    {
+                        "lat": TEST_LAT_SF,
+                        "lon": TEST_LON_SF,
+                        "label": "SF",
+                        "precisionBits": 12,
+                    }
+                ],
+                zoom=10,
+                image_size=(400, 300),
+            )
+
+        mock_circle_cls.assert_called_once()
+        _center, radius_km = mock_circle_cls.call_args.args
+        # Fixed oracle, independent of the helper: staticmaps S2 constant
+        # 23905787.925008 m * 0.5**12 / 1000.
+        assert radius_km == pytest.approx(5.836374005128906)
+
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_adds_precision_circles_before_labels(self, mock_context_class):
+        """All precision circles render before any label so fills cannot hide text."""
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_pillow.return_value = MagicMock()
+
+        with patch("staticmaps.Circle") as mock_circle_cls:
+            get_map(
+                [
+                    {
+                        "lat": TEST_LAT_SF,
+                        "lon": TEST_LON_SF,
+                        "label": "SF",
+                        "precisionBits": 12,
+                    },
+                    {"lat": 37.7849, "lon": -122.4094, "label": "Oakland"},
+                    {
+                        "lat": 37.8044,
+                        "lon": -122.2712,
+                        "label": "Berkeley",
+                        "precisionBits": 13,
+                    },
+                    {
+                        "lat": 37.8144,
+                        "lon": -122.2812,
+                        "label": "Bad",
+                        "precisionBits": "abc",
+                    },
+                    {
+                        "lat": 37.8244,
+                        "lon": -122.2912,
+                        "label": "Zero",
+                        "precisionBits": 0,
+                    },
+                ],
+                zoom=10,
+                image_size=(400, 300),
+            )
+
+        objects = [call.args[0] for call in mock_context.add_object.call_args_list]
+        circle_instance = mock_circle_cls.return_value
+        assert objects[:2] == [circle_instance, circle_instance]
+        labels = objects[2:]
+        assert len(labels) == 5
+        assert all(isinstance(label, TextLabel) for label in labels)
+        assert [label._text for label in labels] == [
+            "SF",
+            "Oakland",
+            "Berkeley",
+            "Bad",
+            "Zero",
+        ]
+
 
 class TestGetMapCairoRendering:
     """Test cases for Cairo-first map rendering with automatic Pillow fallback."""
@@ -1208,6 +1291,99 @@ class TestPrecisionBitsToMeters(unittest.TestCase):
         result = precision_bits_to_meters(12)
         self.assertIsInstance(result, float)
         self.assertGreater(result, 0)
+
+
+def _precision_circle_render_driver(*, force_pillow: bool) -> str:
+    src_dir = str(Path(__file__).resolve().parent.parent / "src")
+    lines = [
+        "import io",
+        "import sys",
+        f"sys.path.insert(0, {src_dir!r})",
+        "from PIL import Image, ImageChops",
+        "import staticmaps",
+        "import mmrelay.plugins.map_plugin as map_plugin",
+        "tile = Image.new('RGB', (256, 256), (240, 235, 228))",
+        "buffer = io.BytesIO()",
+        "tile.save(buffer, format='PNG')",
+        "tile_bytes = buffer.getvalue()",
+        "staticmaps.Context._fetch_tile = lambda self, z, x, y: tile_bytes",
+    ]
+    if force_pillow:
+        lines.append("map_plugin.cairo = None")
+    lines.extend(
+        [
+            "locations = [",
+            "    {'lat': 37.7749, 'lon': -122.4194, 'label': 'SF', 'precisionBits': 12},",
+            "    {'lat': 37.7790, 'lon': -122.4140, 'label': 'N1', 'precisionBits': 13},",
+            "    {'lat': 37.7820, 'lon': -122.4080, 'label': 'N2', 'precisionBits': 14},",
+            "    {'lat': 37.7849, 'lon': -122.4094, 'label': 'Oakland', 'precisionBits': 16},",
+            "    {'lat': 37.7880, 'lon': -122.4120, 'label': 'N3', 'precisionBits': 19},",
+            "    {'lat': 37.7900, 'lon': -122.4050, 'label': 'NoPrecision'},",
+            "    {'lat': 37.7950, 'lon': -122.4000, 'label': 'Bad', 'precisionBits': 'abc'},",
+            "    {'lat': 37.8000, 'lon': -122.3950, 'label': 'Zero', 'precisionBits': 0},",
+            "]",
+            "image = map_plugin.get_map(",
+            "    locations, zoom=10, image_size=(400, 300)",
+            ").convert('RGB')",
+            "baseline = [",
+            "    {k: v for k, v in loc.items() if k != 'precisionBits'}",
+            "    for loc in locations",
+            "]",
+            "baseline_image = map_plugin.get_map(",
+            "    baseline, zoom=10, image_size=(400, 300)",
+            ").convert('RGB')",
+            "diff = ImageChops.difference(image, baseline_image)",
+            "darkened = sum(1 for pixel in diff.getdata() if max(pixel) >= 20)",
+            "assert darkened >= 300, (",
+            "    f'precision circles missing from render: {darkened} darkened pixels'",
+            ")",
+            "histogram = image.histogram()",
+            "channel_totals = [",
+            "    sum(value * count for value, count in enumerate(histogram[offset:offset + 256]))",
+            "    for offset in (0, 256, 512)",
+            "]",
+            "mean_brightness = sum(channel_totals) / (3 * image.width * image.height)",
+            "assert mean_brightness >= 200.0, (",
+            "    f'map darkened by precision circles: mean brightness {mean_brightness:.1f}'",
+            ")",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def test_get_map_pillow_precision_circle_rendering_stays_bright():
+    """
+    Render a dense mesh of precision circles through real Pillow rendering.
+
+    Precision circles must reach the rendered context, proven against an
+    identical precision-free baseline, and oversized circles fail the
+    mean-brightness guard: their translucent black fills stack across
+    synthetic bright tiles and pull the image mean well below the tile color.
+    """
+    driver = _precision_circle_render_driver(force_pillow=True)
+    result = subprocess.run(  # nosec B603 - driver text is a static string
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, f"Pillow rendering driver failed:\n{result.stderr}"
+
+
+def test_get_map_cairo_precision_circle_rendering_stays_bright():
+    """Render the same dense mesh through real Cairo rendering when available."""
+    if mmrelay.plugins.map_plugin.cairo is None:
+        pytest.skip("pycairo not installed")
+    driver = _precision_circle_render_driver(force_pillow=False)
+    result = subprocess.run(  # nosec B603 - driver text is a static string
+        [sys.executable, "-c", driver],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, f"Cairo rendering driver failed:\n{result.stderr}"
 
 
 class TestGetMapEdgeCases:
