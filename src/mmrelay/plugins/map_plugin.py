@@ -1,5 +1,6 @@
 import asyncio
 import importlib
+import math
 import re
 import sys
 from typing import TYPE_CHECKING, Any, cast
@@ -68,6 +69,33 @@ SVG_LABEL_TEXT_COLOR = f"#{MAP_LABEL_TEXT_COLOR[0]:02x}{MAP_LABEL_TEXT_COLOR[1]:
 SVG_LABEL_FILL_OPACITY = MAP_LABEL_FILL_COLOR[3] / float(RGBA_CHANNEL_MAX)
 SVG_LABEL_OUTLINE_OPACITY = MAP_LABEL_OUTLINE_COLOR[3] / float(RGBA_CHANNEL_MAX)
 SVG_LABEL_TEXT_OPACITY = MAP_LABEL_TEXT_COLOR[3] / float(RGBA_CHANNEL_MAX)
+
+
+def _mean_longitude(longitudes: list[float]) -> float:
+    """
+    Compute a mean longitude that stays meaningful across the antimeridian.
+
+    A plain arithmetic mean places the center of a node set spanning the date
+    line (e.g. 179.8 and -179.9) near longitude 0, pushing every node off the
+    rendered map. Locations whose spread does not cross the antimeridian keep
+    the plain mean; spanning sets use the circular mean, wrapped to [-180, 180).
+
+    Parameters:
+        longitudes (list[float]): Longitudes in degrees to average.
+
+    Returns:
+        float: Wrap-aware mean longitude in degrees in [-180, 180).
+    """
+    if not longitudes:
+        return 0.0
+    if max(longitudes) - min(longitudes) <= 180.0:
+        return sum(longitudes) / len(longitudes)
+    x = sum(math.cos(math.radians(lon)) for lon in longitudes)
+    y = sum(math.sin(math.radians(lon)) for lon in longitudes)
+    mean = math.degrees(math.atan2(y, x))
+    if mean >= 180.0:
+        mean -= 360.0
+    return mean
 
 
 def precision_bits_to_meters(bits: int) -> float | None:
@@ -367,7 +395,7 @@ def get_map(
 
     if valid_locations:
         avg_lat = sum(lat for lat, _, _ in valid_locations) / len(valid_locations)
-        avg_lon = sum(lon for _, lon, _ in valid_locations) / len(valid_locations)
+        avg_lon = _mean_longitude([lon for _, lon, _ in valid_locations])
         context.set_center(staticmaps.create_latlng(avg_lat, avg_lon))
 
     circles: list[Any] = []
