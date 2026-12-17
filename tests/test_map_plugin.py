@@ -23,7 +23,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
-import staticmaps
 from nio import RoomGetStateEventError, RoomSendResponse
 
 # Add src to path for imports
