@@ -1838,7 +1838,9 @@ def _install_offline_render(monkeypatch):
             "staticmaps",
         )
         for name in mocked_names:
-            sys.modules.pop(name, None)
+            # delitem (unlike pop) records the suite mock so monkeypatch's
+            # teardown puts it back in sys.modules after the real modules.
+            monkeypatch.delitem(sys.modules, name, raising=False)
         _real_render_stack = {
             name: importlib.import_module(name) for name in mocked_names
         }
