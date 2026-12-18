@@ -11,6 +11,8 @@ Tests the map generation plugin including:
 """
 
 import asyncio
+import importlib
+import io
 import os
 import subprocess  # nosec B404 - runs a static conversion driver, not untrusted input
 import sys
@@ -305,6 +307,70 @@ class TestGetMap:
             "Bad",
             "Zero",
         ]
+
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_centers_antimeridian_spanning_locations(self, mock_context_class):
+        """Locations spanning the antimeridian center near the date line, not near longitude 0."""
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_pillow.return_value = MagicMock()
+
+        get_map(
+            [
+                {"lat": 10.0, "lon": 179.8, "label": "West"},
+                {"lat": 10.0, "lon": -179.9, "label": "East"},
+            ],
+            zoom=10,
+            image_size=(400, 300),
+        )
+
+        (latlng,) = mock_context.set_center.call_args.args
+        assert latlng.lng().degrees == pytest.approx(179.95, abs=0.01)
+        assert latlng.lat().degrees == pytest.approx(10.0)
+
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_centers_antimeridian_opposite_locations(self, mock_context_class):
+        """Exactly opposite antimeridian locations center on the date line (wrapped to -180)."""
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_pillow.return_value = MagicMock()
+
+        get_map(
+            [
+                {"lat": 0.0, "lon": 179.9, "label": "West"},
+                {"lat": 0.0, "lon": -179.9, "label": "East"},
+            ],
+            zoom=10,
+            image_size=(400, 300),
+        )
+
+        (latlng,) = mock_context.set_center.call_args.args
+        assert latlng.lng().degrees == pytest.approx(-180.0, abs=0.01)
+
+    @patch("mmrelay.plugins.map_plugin.cairo", None)
+    @patch("staticmaps.Context")
+    def test_get_map_centers_same_hemisphere_locations_unchanged(
+        self, mock_context_class
+    ):
+        """Locations that do not span the antimeridian keep the plain coordinate mean."""
+        mock_context = MagicMock()
+        mock_context_class.return_value = mock_context
+        mock_context.render_pillow.return_value = MagicMock()
+
+        get_map(
+            [
+                {"lat": TEST_LAT_SF, "lon": -122.4194, "label": "SF"},
+                {"lat": 37.8044, "lon": -122.2712, "label": "Berkeley"},
+            ],
+            zoom=10,
+            image_size=(400, 300),
+        )
+
+        (latlng,) = mock_context.set_center.call_args.args
+        assert latlng.lng().degrees == pytest.approx(-122.3453, abs=0.0001)
+        assert latlng.lat().degrees == pytest.approx(37.78965, abs=0.0001)
 
 
 class TestGetMapCairoRendering:
@@ -1716,6 +1782,180 @@ class TestMapPluginHandleRoomMessage(unittest.TestCase):
                 )
 
             asyncio.run(run_test())
+
+
+_MAP_TILE_COLORS = ((232, 222, 212), (216, 228, 214))
+_BALLOON_WHITE = (255, 255, 255)
+_BALLOON_TEXT = (0, 0, 0)
+
+# Real render stack, imported once with the suite mocks out of sys.modules.
+_real_render_stack: dict[str, object] | None = None
+
+
+class _OfflineTileDownloader:
+    """Serve deterministic solid-color tiles without touching the network.
+
+    Duck-typed against ``staticmaps.TileDownloader`` (only ``get`` is called),
+    because tests.mocks replaces the ``staticmaps`` module at collection time.
+    Tile colors are chosen so they never equal the opaque marker colors
+    (pure white fill, pure black text), keeping rendered-marker detection
+    independent of tile content.
+    """
+
+    def __init__(self, image_module):
+        self._image = image_module
+
+    def get(self, provider, cache_dir, z, x, y):
+        if y < 0 or y >= 2**z:
+            return None
+        image = self._image.new("RGB", (256, 256), _MAP_TILE_COLORS[(x + y) % 2])
+        buffer = io.BytesIO()
+        image.save(buffer, format="PNG")
+        return buffer.getvalue()
+
+
+def _install_offline_render(monkeypatch):
+    """Swap in the real render stack and serve it synthetic offline tiles.
+
+    tests.mocks replaces ``staticmaps``, ``s2sphere``, and ``PIL`` in
+    sys.modules for the whole suite, and mmrelay binds those mocks at import
+    time. These tests need the real renderer and real Pillow pixels, so the
+    module entries and the plugin's bindings are pointed at the real packages
+    for the test's duration; tile fetches go through a synthetic downloader,
+    so the render never touches the network.
+
+    Returns the real ``PIL.Image`` module for tile generation.
+    """
+    global _real_render_stack
+
+    if _real_render_stack is None:
+        mocked_names = (
+            "PIL",
+            "PIL.Image",
+            "PIL.ImageDraw",
+            "PIL.ImageFont",
+            "s2sphere",
+            "staticmaps",
+        )
+        for name in mocked_names:
+            # delitem (unlike pop) records the suite mock so monkeypatch's
+            # teardown puts it back in sys.modules after the real modules.
+            monkeypatch.delitem(sys.modules, name, raising=False)
+        _real_render_stack = {
+            name: importlib.import_module(name) for name in mocked_names
+        }
+
+    # Point the mocked sys.modules entries at the real modules for this test;
+    # monkeypatch restores the suite mocks afterwards.
+    for name, module in _real_render_stack.items():
+        monkeypatch.setitem(sys.modules, name, module)
+
+    real_image = _real_render_stack["PIL.Image"]
+    real_staticmaps = _real_render_stack["staticmaps"]
+
+    plugin_module = mmrelay.plugins.map_plugin
+    monkeypatch.setattr(plugin_module, "staticmaps", real_staticmaps)
+    monkeypatch.setattr(plugin_module, "PILImage", real_image)
+    monkeypatch.setattr(plugin_module, "ImageFont", _real_render_stack["PIL.ImageFont"])
+
+    original_init = real_staticmaps.Context.__init__
+
+    def offline_init(self):
+        original_init(self)
+        self.set_tile_downloader(_OfflineTileDownloader(real_image))
+
+    monkeypatch.setattr(real_staticmaps.Context, "__init__", offline_init)
+    return real_image
+
+
+def _render_map_command(monkeypatch, nodes, zoom=12):
+    """Drive a !map command through the production caller; capture the sent image."""
+    plugin = Plugin()
+    plugin.config = {"zoom": zoom, "active": True, "require_bot_mention": False}
+    event = MagicMock()
+    event.body = "!map"
+    event.event_id = "$render-e2e"
+    room = MagicMock()
+    room.room_id = "!render:lab.test"
+    captured = {}
+    matrix_client = MagicMock()
+    matrix_client.room_send = AsyncMock(return_value=MagicMock())
+
+    async def fake_connect_matrix():
+        return matrix_client
+
+    async def fake_send_image(client, room_id, image, filename):
+        captured["filename"] = filename
+        captured["image"] = image
+        return MagicMock()
+
+    async def fake_meshtastic_async():
+        return SimpleNamespace(nodes=nodes)
+
+    monkeypatch.setattr(mmrelay.matrix_utils, "connect_matrix", fake_connect_matrix)
+    monkeypatch.setattr(mmrelay.matrix_utils, "send_image", fake_send_image)
+    monkeypatch.setattr(
+        mmrelay.plugins.map_plugin, "_connect_meshtastic_async", fake_meshtastic_async
+    )
+    result = asyncio.run(plugin.handle_room_message(room, event, "!map"))
+    return result, captured
+
+
+def _count_colors(image, box, colors):
+    """Count pixels of the given exact colors inside the crop box."""
+    region = image.convert("RGB").crop(box)
+    counts = {color: n for n, color in region.getcolors(maxcolors=1 << 20) or []}
+    return sum(counts.get(color, 0) for color in colors)
+
+
+class TestMapPluginRenderedOutput:
+    """End-to-end render guards: production caller through the real get_map.
+
+    Existing handle_room_message tests patch get_map, so renderer-visible
+    regressions pass CI; these tests control only external seams (offline
+    tiles, participants, PNG capture) and assert on the rendered pixels the
+    user actually receives.
+    """
+
+    def test_handle_room_message_renders_markers_for_antimeridian_nodes(
+        self, monkeypatch
+    ):
+        """!map across the date line sends a map with both markers visible.
+
+        Nodes at 179.8E and 179.9W must land in opposite halves of the image.
+        The shipped plain-mean center pushed both anchors off-canvas, so the
+        shipped code renders zero marker pixels and this assertion fails.
+        """
+        _install_offline_render(monkeypatch)
+        nodes = {
+            "west": {
+                "position": {"latitude": 10.0, "longitude": 179.8},
+                "user": {"shortName": "W1"},
+            },
+            "east": {
+                "position": {"latitude": 10.0, "longitude": -179.9},
+                "user": {"shortName": "E2"},
+            },
+        }
+
+        result, captured = _render_map_command(monkeypatch, nodes)
+
+        assert result is True
+        assert captured["filename"] == "location.png"
+        image = captured["image"]
+        assert image.size == (1000, 1000)
+        width, height = image.size
+        # Excluding the bottom rows removes the attribution strip, the only
+        # non-marker source of white/black pixels.
+        visible_box = (0, 0, width, height - 80)
+        assert _count_colors(image, visible_box, (_BALLOON_WHITE,)) >= 100
+        assert _count_colors(image, visible_box, (_BALLOON_TEXT,)) >= 20
+        left_box = (0, 0, width // 2, height - 80)
+        right_box = (width // 2, 0, width, height - 80)
+        assert _count_colors(image, left_box, (_BALLOON_WHITE,)) >= 100
+        assert _count_colors(image, right_box, (_BALLOON_WHITE,)) >= 100
+        assert _count_colors(image, left_box, (_BALLOON_TEXT,)) >= 8
+        assert _count_colors(image, right_box, (_BALLOON_TEXT,)) >= 8
 
 
 if __name__ == "__main__":
