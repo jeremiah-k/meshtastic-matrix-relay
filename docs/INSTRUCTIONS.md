@@ -64,12 +64,15 @@ uv tool install mmrelay
 ```
 
 Update with `pipx upgrade mmrelay` or `uv tool upgrade mmrelay`, matching your
-installer. For encrypted Matrix rooms on supported native platforms, install
-`pipx install 'mmrelay[e2e]'` or `uv tool install 'mmrelay[e2e]'` instead.
-The sample configuration enables E2EE by default; consult the
-[E2EE Guide](E2EE.md) for supported systems. Docker already includes E2EE
-requirements. See the [Windows Guide](WINDOWS.md) for the optional Windows
-installer, platform limitations, and default data location.
+installer.
+
+For encrypted Matrix rooms on supported native platforms, install
+`pipx install 'mmrelay[e2e]'` or `uv tool install 'mmrelay[e2e]'` instead. The
+sample configuration enables E2EE by default; consult the [E2EE Guide](E2EE.md)
+for supported systems. Docker already includes E2EE requirements.
+
+See the [Windows Guide](WINDOWS.md) for the optional Windows installer,
+platform limitations, and default data location.
 
 ### Optional: Cairo map rendering
 

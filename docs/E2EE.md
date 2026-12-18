@@ -278,8 +278,10 @@ for the one-time cross-signing upload. It is not written to `credentials.json`.
 For a native OAuth session, `mmrelay auth login --oauth` initializes the configured
 E2EE store and attempts the same own-device signing without a password. A saved
 OAuth session can be reused to retry signing; it is not replaced by another login.
+
 If the signing sidecar is missing but the server already has an identity, restore
 a backup or explicitly request `mmrelay auth login --oauth --reset-cross-signing`.
+
 The reset can require browser approval and retains the current OAuth device and
 encryption store. It replaces the account signing identity, so other clients may
 need to trust the account again. See [native OAuth setup](MATRIX_OAUTH.md).
@@ -350,8 +352,10 @@ makes a best-effort attempt to create or reuse a minimal cross-signing identity
 for the bot account and sign its own device. A successful bootstrap establishes
 the Matrix signing relationship expected by signed-device clients: the master
 key signs the self-signing key, and the self-signing key signs the device.
+
 MMRelay then queries the homeserver and verifies that exact chain against the
 persisted local identity instead of trusting only the provider's sidecar state.
+
 If an existing device has lost only its self-signing signature, MMRelay can
 re-publish that signature without rotating the master or self-signing keys.
 

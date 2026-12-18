@@ -339,7 +339,11 @@ Use environment variables **only** when:
 
 **For Portainer users:** Set them in Portainer's environment variables section.
 
-**Important:** Environment variables override corresponding config.yaml settings when present. Use them sparingly, document which settings you're overriding, and avoid placing secrets in env where they can appear in process lists and `docker inspect`. For sensitive values in orchestrators, prefer secrets (e.g., Docker/Kubernetes secrets).
+**Important:** Environment variables override corresponding config.yaml settings when present.
+
+Use them sparingly, document which settings you're overriding, and avoid placing secrets in env where they can appear in process lists and `docker inspect`.
+
+For sensitive values in orchestrators, prefer secrets (e.g., Docker/Kubernetes secrets).
 
 ### Environment Variable to Config.yaml Mapping
 

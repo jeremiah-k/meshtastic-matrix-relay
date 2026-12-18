@@ -1,24 +1,29 @@
 # Sharing Rooms with Other Relays
 
-Several relays can bridge different radio meshes into the same Matrix room:
-two MMRelay instances each bridging their own mesh, or an MMRelay instance
+Several relays can bridge different radio meshes into the same Matrix room: two
+MMRelay instances each bridging their own mesh, or an MMRelay instance
 alongside [MEDRE](https://github.com/jeremiah-k/medre), a separate bridge
-project that can also serve the room. MMRelay instances configure trusted
-peer Matrix accounts; MEDRE instead allowlists rooms and treats embedded
-relay provenance as untrusted. One deployment rule reduces echo-loop risk,
-but trust settings do not provide distributed loop prevention. This page covers shared rooms generally; see the
+project that can also serve the room. MMRelay instances configure trusted peer
+Matrix accounts; MEDRE instead allowlists rooms and treats embedded relay
+provenance as untrusted.
+
+One deployment rule reduces echo-loop risk, but trust settings do not provide
+distributed loop prevention. This page covers shared rooms generally; see the
 [MEDRE side of the setup](https://github.com/jeremiah-k/medre/blob/main/docs/ops/shared-rooms-with-mmrelay.md)
 for what a MEDRE operator configures.
 
 ## How shared rooms work
 
 MMRelay uses MEDRE's message format for radio messages it posts to Matrix,
-which is what lets MMRelay and MEDRE share a room. The original visible body is retained, but a second relay may add its own
-visible prefix rather than stripping the first one. For example,
-`[node/mesh]: [sender/origin]: message` has two expected attribution layers;
-this is not necessarily a loop. The needed MEDRE packages install with
-MMRelay. Reply and reaction correlation depends on the receiving transport's
-supported relation bindings, not an arbitrary cross-transport guarantee.
+which is what lets MMRelay and MEDRE share a room. The original visible body is
+retained, but a second relay may add its own visible prefix rather than
+stripping the first one. For example, `[node/mesh]: [sender/origin]: message`
+has two expected attribution layers; this is not necessarily a loop.
+
+The needed MEDRE packages install with MMRelay.
+
+Reply and reaction correlation depends on the receiving transport's supported
+relation bindings, not an arbitrary cross-transport guarantee.
 
 ## Trust every relay in the room
 
@@ -55,18 +60,22 @@ the drop warning (see below) to check the peer account.
 
 ## Keep one relay per radio mesh
 
-Avoid message loops: do not connect two relays to the same Meshtastic mesh
-and Matrix room unless you have separately tested how loops are prevented in
-your topology. Mutual trust is required for shared-room peer handling, **but
-it is not a general-purpose loop-prevention mechanism**; incorrect room or
-radio topology can still cause repeated traffic.
+Avoid message loops: do not connect two relays to the same Meshtastic mesh and
+Matrix room unless you have separately tested how loops are prevented in your
+topology.
 
-As a plain rule: keep one relay per radio mesh. Two relays attached to the
-same mesh while sharing a room relay each other's messages back until the
-mesh and the room flood. With one relay per mesh — each bridge attached to
-its own mesh, meeting only in shared rooms — the direct same-mesh echo cycle
-is avoided. This topology does not guarantee exactly-once transmission or
-eliminate every cross-instance loop or duplicated retry.
+Mutual trust is required for shared-room peer handling, **but it is not a
+general-purpose loop-prevention mechanism**; incorrect room or radio topology
+can still cause repeated traffic.
+
+As a plain rule: keep one relay per radio mesh. Two relays attached to the same
+mesh while sharing a room relay each other's messages back until the mesh and
+the room flood.
+
+With one relay per mesh — each bridge attached to its own mesh, meeting only in
+shared rooms — the direct same-mesh echo cycle is avoided. This topology does
+not guarantee exactly-once transmission or eliminate every cross-instance loop
+or duplicated retry.
 
 MMRelay also drops a trusted peer message whose reported meshnet matches its
 own local meshnet, so a same-mesh echo cannot relay through it twice.

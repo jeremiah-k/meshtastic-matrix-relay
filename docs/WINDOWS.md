@@ -99,7 +99,9 @@ historical nested AppData home. Upgrades **do not move that data automatically**
 MMRelay continues to discover the existing home. If everything is working, no
 migration is required merely because a newer installer is installed.
 
-When a discovered older home can be relocated into an empty default data home, the installer's Finish page offers **Review and migrate existing MMRelay data**. This option is unchecked and opens the preview-and-confirm flow before any selected relay launch. It is absent on fresh installs, after migration, with explicit home overrides, or when the destination contains data. Silent installs do not offer or run migration. An applicable home also gets one startup reminder; nothing moves automatically.
+When a discovered older home can be relocated into an empty default data home, the installer's Finish page offers **Review and migrate existing MMRelay data**. This option is unchecked and opens the preview-and-confirm flow before any selected relay launch.
+
+It is absent on fresh installs, after migration, with explicit home overrides, or when the destination contains data. Silent installs do not offer or run migration. An applicable home also gets one startup reminder; nothing moves automatically.
 
 If you _choose_ to relocate an older home:
 
@@ -110,6 +112,7 @@ If you _choose_ to relocate an older home:
 
 The guided operation refuses explicit home overrides, running instances, and
 occupied destinations; it retains a snapshot under `.migration_backups`.
+
 After the migration steps succeed, redundant legacy SQLite databases and their
 sidecars are copied into `.migration_backups/legacy-databases-*`, byte-verified,
 and removed from the live legacy directories. The active database is preserved,

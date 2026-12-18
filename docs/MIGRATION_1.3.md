@@ -183,9 +183,13 @@ If you installed via pip/pipx instead of the Windows installer, the default HOME
    .\mmrelay.exe verify-migration
    ```
 
-Guided migration moves only the automatically selected installation's state. It preserves credentials already under `matrix`, the SQLite database, core-plugin data, custom/community plugins (including standalone files), and installed plugin dependencies. A source snapshot is saved under the destination's `.migration_backups` directory before applying changes. If a migration step fails, the source is restored from that snapshot; partial source and destination state is retained in the snapshot for recovery instead of being merged into the restored home.
+Guided migration moves only the automatically selected installation's state. It preserves credentials already under `matrix`, the SQLite database, core-plugin data, custom/community plugins (including standalone files), and installed plugin dependencies.
 
-If the destination contains real data, guided migration refuses before moving any files; it never silently merges installations or enables `--force`. Explicit home overrides are also refused by this mode. Review both homes with `mmrelay paths` and use ordinary `mmrelay --home <chosen-target> migrate --dry-run` for a deliberate manual migration instead. Check any explicit absolute paths in your configuration before relocating data; the tool does not rewrite arbitrary plugin settings.
+A source snapshot is saved under the destination's `.migration_backups` directory before applying changes. If a migration step fails, the source is restored from that snapshot; partial source and destination state is retained in the snapshot for recovery instead of being merged into the restored home.
+
+If the destination contains real data, guided migration refuses before moving any files; it never silently merges installations or enables `--force`. Explicit home overrides are also refused by this mode.
+
+Review both homes with `mmrelay paths` and use ordinary `mmrelay --home <chosen-target> migrate --dry-run` for a deliberate manual migration instead. Check any explicit absolute paths in your configuration before relocating data; the tool does not rewrite arbitrary plugin settings.
 
 After a successful move, normal launchers discover `%LOCALAPPDATA%\mmrelay`. The executable stays in its installation directory. Source snapshots and migration backups are retained; remove them only after verifying the relay and keeping an independent backup.
 
