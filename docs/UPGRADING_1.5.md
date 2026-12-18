@@ -57,14 +57,17 @@ On native Linux/macOS the default home is `~/.mmrelay`; native Windows normally
 uses `%LOCALAPPDATA%\mmrelay`; in Docker/Helm/Kubernetes it is `/data` in the
 container, backed by the configured host mount or PVC. **These are defaults:**
 `MMRELAY_HOME`, `--home`, installer migration and container mounts may change
-them. Check `mmrelay paths` **with the service's settings** before stopping
-it, and identify the effective config file from `--config` or the actual
-config search path (which can include the service's working directory). If the
-active config is outside the selected data home, **back it up separately** and
-record the original absolute path and permissions. Include custom service
-units, Compose files, environment files, and deployment overlays in your
-upgrade backup. Protect backups like credentials—never publish them in issue
-reports or CI.
+them.
+
+Check `mmrelay paths` **with the service's settings** before stopping it, and
+identify the effective config file from `--config` or the actual config search
+path (which can include the service's working directory). If the active config
+is outside the selected data home, **back it up separately** and record the
+original absolute path and permissions.
+
+Include custom service units, Compose files, environment files, and deployment
+overlays in your upgrade backup. Protect backups like credentials—never publish
+them in issue reports or CI.
 
 For a native Linux/macOS instance using the **default** `~/.mmrelay` home,
 after stopping it:

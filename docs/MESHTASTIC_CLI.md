@@ -76,7 +76,11 @@ Generic setters also enforce the destructive tier: writes to the `lora`, `securi
 
 ## Requirements on the remote node
 
-Remote admin traffic rides the admin channel: the first enabled channel literally named `admin`, else channel 0, resolved from the relay node's channel table; the remote node must share that channel. Admin requests are PKI-encrypted on the wire — a firmware 2.5+ node accepts them only from senders whose public key appears in its admin key list — and firmware 2.5+ requires an admin session passkey, which mtjk requests automatically; if the remote node withholds admin rights the command fails with a timeout or NAK error in the reply. Command completion uses acknowledgments or correlated admin responses as required by the selected verb.
+Remote admin traffic rides the admin channel: the first enabled channel literally named `admin`, else channel 0, resolved from the relay node's channel table; the remote node must share that channel.
+
+Admin requests are PKI-encrypted on the wire — a firmware 2.5+ node accepts them only from senders whose public key appears in its admin key list — and firmware 2.5+ requires an admin session passkey, which mtjk requests automatically; if the remote node withholds admin rights the command fails with a timeout or NAK error in the reply.
+
+Command completion uses acknowledgments or correlated admin responses as required by the selected verb.
 
 ## Safety properties
 

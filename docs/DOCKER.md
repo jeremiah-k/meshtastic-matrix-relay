@@ -392,7 +392,9 @@ Uses the same directories as standalone installation:
 - **Home Directory**: `~/.mmrelay/` (mounted to `/data`). This directory on your host contains the configuration (`config.yaml`), and subdirectories for the database (`database/meshtastic.sqlite`), logs (`logs/`), plugins (`plugins/custom/` and `plugins/community/`), and matrix auth/E2EE data (`matrix/credentials.json`, `matrix/store/`).
 
 **Volume Mounting Explanation:**
-The Docker compose files mount `~/.mmrelay/` to `/data`. This ensures that all persistent application data, including configuration, stays together in a single directory. On SELinux systems, add `:Z` to volume options to label mounts correctly, e.g., `~/.mmrelay:/data:Z` (the `:Z` label is appended to the container mount portion to correctly label the host-mounted volume).
+The Docker compose files mount `~/.mmrelay/` to `/data`. This ensures that all persistent application data, including configuration, stays together in a single directory.
+
+On SELinux systems, add `:Z` to volume options to label mounts correctly, e.g., `~/.mmrelay:/data:Z` (the `:Z` label is appended to the container mount portion to correctly label the host-mounted volume).
 
 **Environment Configuration:**
 Docker Compose uses environment variables to set container paths. The sample files set:

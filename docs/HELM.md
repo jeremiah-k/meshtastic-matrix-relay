@@ -532,13 +532,16 @@ and SQLite database, so two pods must never run at once.
 
 If upgrading from 1.2.x or earlier, follow [the 1.3 migration guide](MIGRATION_1.3.md)
 first. Review the [1.5 upgrade checklist](UPGRADING_1.5.md).
+
 Back up existing Helm values and the PVC first: `--reuse-values` preserves
 previously configured settings (including `persistence.existingClaim` and
-secrets) instead of silently replacing them with chart defaults. The command
-below also clears a previously pinned `image.digest` so the new tag takes
-effect. If you intend to pin a new digest, supply that verified digest instead.
-If changing the values structure, supply an audited migration values file rather
-than relying on an unexamined merge of old values with new chart defaults.
+secrets) instead of silently replacing them with chart defaults.
+
+The command below also clears a previously pinned `image.digest` so the new tag
+takes effect. If you intend to pin a new digest, supply that verified digest
+instead. If changing the values structure, supply an audited migration values
+file rather than relying on an unexamined merge of old values with new chart
+defaults.
 
 ```bash
 # May contain secrets if you placed credentials in Helm values: store securely.
