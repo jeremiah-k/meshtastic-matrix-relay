@@ -412,15 +412,18 @@ async def test_outbound_renderer_rejects_invented_native_relation():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("packet_id", [0, 4])
-async def test_unbound_radio_reply_keeps_generic_reference_and_authored_body(packet_id):
+async def test_unbound_radio_reply_relays_as_ordinary_authored_text(packet_id):
+    """An unresolvable radio reply id never advertises a reply relation.
+
+    The room event must carry the authored body on the empty-relation path:
+    no m.relates_to, no bridge relation hint, an empty envelope
+    relation_info — the qualified no-relation contract.
+    """
     content = await render(meshtastic_replyId=packet_id)
     assert content["body"] == "Radio text 🦉"
     assert "m.relates_to" not in content
-    relation = content["medre"]["metadata"]["bridge_context"]["relations"][0]
-    assert relation["relation_type"] == "reply"
-    assert relation["target_native_ref"]["native_message_id"] == str(packet_id)
-    assert relation["target_native_ref"]["adapter"] == "mmrelay.meshtastic"
-    assert relation["target_native_ref"]["native_channel_id"] == "0"
+    assert content["medre"]["metadata"]["bridge_context"]["relations"] == []
+    assert content["medre"]["envelope"]["relation_info"] == ""
 
 
 @pytest.mark.asyncio
@@ -436,19 +439,22 @@ async def test_radio_channel_is_independent_of_meshnet_label(reaction):
     context = content["medre"]["metadata"]["bridge_context"]
     assert envelope["source_channel"] == "0"
     assert envelope["source_native_ref"]["native_channel_id"] == "0"
-    assert context["relations"][0]["target_native_ref"]["native_channel_id"] == "0"
     assert context["source"]["native_facts"]["fields"]["meshnet_label"] == "LocalMesh"
     assert content["body"] == "Radio text 🦉"
+    if reaction:
+        assert context["relations"][0]["target_native_ref"]["native_channel_id"] == "0"
+    else:
+        assert context["relations"] == []
 
 
 @pytest.mark.asyncio
 async def test_missing_radio_channel_uses_numeric_primary_not_meshnet_label():
-    content = await render(meshtastic_replyId=0, source_channel_id=None)
+    content = await render(source_channel_id=None)
     envelope = content["medre"]["envelope"]
     context = content["medre"]["metadata"]["bridge_context"]
     assert envelope["source_channel"] == "0"
     assert envelope["source_native_ref"]["native_channel_id"] == "0"
-    assert context["relations"][0]["target_native_ref"]["native_channel_id"] == "0"
+    assert context["relations"] == []
     assert context["source"]["native_facts"]["fields"]["meshnet_label"] == "LocalMesh"
 
 
