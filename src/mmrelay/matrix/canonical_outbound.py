@@ -26,7 +26,6 @@ from medre.core.events import (
 )
 from medre.core.rendering.attribution import RelayAttribution
 from medre.core.rendering.renderer import RenderingContext
-from medre.core.rendering.text_helpers import extract_relation_text
 
 from mmrelay.constants.messages import DEFAULT_CHANNEL_VALUE
 
@@ -208,20 +207,11 @@ async def render_matrix_relay_content(
             ),
         )
 
-    elif meshtastic_replyId is not None:
-        relations = (
-            EventRelation(
-                relation_type="reply",
-                target_event_id=None,
-                target_native_ref=NativeRef(
-                    adapter=_MESH_SOURCE,
-                    native_channel_id=source_channel,
-                    native_message_id=str(meshtastic_replyId),
-                ),
-                key=None,
-                fallback_text=None,
-            ),
-        )
+    # An unresolved radio reply id (no message-map row resolved it) is never
+    # turned into a relation: the message relays as ordinary authored text on
+    # the empty-relation path. Advertising a mesh-native reply target for a
+    # packet id no scope can resolve only mislabels the room event as a
+    # reply; downstream scopes ignore mesh-native reply targets anyway.
 
     event = CanonicalEvent(
         event_id=str(uuid.uuid4()),
@@ -296,10 +286,7 @@ async def render_matrix_relay_content(
     ):
         raise ValueError("MEDRE returned a non-message Matrix operation")
     content: dict[str, Any] = dict(operation.content)
-    radio_reply = (
-        meshtastic_replyId is not None and not is_reaction and not reply_to_event_id
-    )
-    if not is_reaction and not radio_reply and content.get("body") != message:
+    if not is_reaction and content.get("body") != message:
         raise ValueError("MEDRE Matrix renderer changed the authored message body")
     if reply_to_event_id and content.get("m.relates_to") != {
         "m.in_reply_to": {"event_id": reply_to_event_id}
@@ -334,13 +321,6 @@ async def render_matrix_relay_content(
         != ",".join(sorted({relation.relation_type for relation in relations}))
     ):
         raise ValueError("MEDRE Matrix renderer lost canonical v1 provenance")
-    if radio_reply and (
-        getattr(result, "fallback_applied", None) != "relation_reply"
-        or content.get("body") != extract_relation_text(event)
-    ):
-        raise ValueError(
-            "MEDRE Matrix renderer changed the authored message body or radio reply"
-        )
     metadata = medre_fields.get("metadata") if isinstance(medre_fields, dict) else None
     context = metadata.get("bridge_context") if isinstance(metadata, dict) else None
     source = context.get("source") if isinstance(context, dict) else None
@@ -356,7 +336,7 @@ async def render_matrix_relay_content(
     # The MEDRE renderer defaults to m.text. MMRelay's radio emote
     # fallback is a presentation choice, never an edit/reaction mutation.
     content["msgtype"] = "m.emote" if emote or is_reaction else "m.text"
-    if is_reaction or radio_reply:
+    if is_reaction:
         # MEDRE owns the relation and provenance; MMRelay retains its
         # established human-readable radio presentation in this room.
         content["body"] = message

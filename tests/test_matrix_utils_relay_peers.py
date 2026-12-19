@@ -757,13 +757,21 @@ async def test_thread_explicit_reply_retains_target_but_fallback_does_not(
 async def test_peer_namespaced_reply_hint_uses_local_scope_without_overriding_native_reply(
     relay, monkeypatch, native_reply
 ):
-    wire = await content(message="answer", meshtastic_replyId=0)
-    wire["medre"]["metadata"]["bridge_context"]["relations"][0]["target_native_ref"] = {
-        "adapter": "medre",
-        "native_channel_id": ROOM,
-        "native_message_id": "$hint",
-        "native_thread_id": None,
-    }
+    wire = await content(message="answer")
+    wire["medre"]["metadata"]["bridge_context"]["relations"] = [
+        {
+            "relation_type": "reply",
+            "target_event_id": None,
+            "target_native_ref": {
+                "adapter": "medre",
+                "native_channel_id": ROOM,
+                "native_message_id": "$hint",
+                "native_thread_id": None,
+            },
+            "key": None,
+        }
+    ]
+    wire["medre"]["envelope"]["relation_info"] = "reply"
     if native_reply:
         wire["m.relates_to"] = {"m.in_reply_to": {"event_id": "$native"}}
     handler = AsyncMock(return_value=True)
