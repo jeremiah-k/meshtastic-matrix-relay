@@ -56,7 +56,7 @@ dev = [
   "pyright==1.1.414",
   "types-PyYAML==6.0.12.20261220",
   "types-Markdown==3.11.4.20261217",
-  "types-jsonschema==4.26.0.20261220",
+  "types-jsonschema==4.26.0.20261223",
 ]
 
 [project.urls]
