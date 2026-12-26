@@ -1396,7 +1396,7 @@ requires-dist = [
     { name = "medre-adapter-matrix", specifier = "==0.4.0" },
     { name = "mindroom-nio", specifier = "==1.4.14" },
     { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.14" },
-    { name = "mtjk", specifier = "==2.7.11.post17" },
+    { name = "mtjk", specifier = "==2.7.11.post18" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.5.0" },
     { name = "nh3", specifier = "==0.3.8" },
     { name = "pillow", specifier = "==13.0.0" },
@@ -1490,7 +1490,7 @@ wheels = [
 
 [[package]]
 name = "mtjk"
-version = "2.7.11.post17"
+version = "2.7.11.post18"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "argcomplete" },
@@ -1510,9 +1510,9 @@ dependencies = [
     { name = "wcwidth" },
     { name = "websockets" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/61/e1/8c5584e8b9e9f23a99dd1aab93588696a571a1f5e855012528b349d8c7c8/mtjk-2.7.11.post17.tar.gz", hash = "sha256:9fe1ccb6041384d9526671210310a973a415024ca1dbe8934addef53549534ba", size = 1845507, upload-time = "2026-12-14T19:47:42.015Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/91/2f/57c3a2172cfba5f0c84745bd557876ec27042c2ec6b6dbf89e19fc7b0663/mtjk-2.7.11.post18.tar.gz", hash = "sha256:8b5b54d9079020351960e6e6f6a9c666dc3311c9a73417dd36267360eab61479", size = 1876472, upload-time = "2026-12-24T21:37:50.94Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/69/58/c76411998cd6758705e3908c9d5b47423396aa3d1482562cec266a96bbda/mtjk-2.7.11.post17-py3-none-any.whl", hash = "sha256:1a4f238a5783f27689711859bbda8ce188e694ccccacddf6a1e39c59b5b9591c", size = 1091872, upload-time = "2026-12-14T19:47:39.43Z" },
+    { url = "https://files.pythonhosted.org/packages/87/6b/645fcff37a19182ef3b1b6031094bb281985719defad1d0f60f2f8a7c22e/mtjk-2.7.11.post18-py3-none-any.whl", hash = "sha256:f0896f24fb1d8294fb0182f9b4b4e649210b51b21a4e7510e631436a36415f9a", size = 1104249, upload-time = "2026-12-24T21:37:49.015Z" },
 ]
 
 [[package]]
