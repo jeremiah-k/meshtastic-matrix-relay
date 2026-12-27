@@ -44,7 +44,7 @@ dependencies = [
 [project.optional-dependencies]
 e2e = ["mindroom-nio[e2e]==1.4.14"]
 test = [
-  "coverage==7.18.0",
+  "coverage==7.18.1",
   "pytest==9.2.0",
   "pytest-cov==7.1.0",
   "pytest-asyncio==1.5.0",
