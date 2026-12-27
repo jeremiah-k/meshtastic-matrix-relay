@@ -1012,6 +1012,20 @@ async def test_image_send_requires_delivery_confirmation(response):
     client.room_send.assert_awaited_once()
 
 
+@pytest.mark.parametrize("explicit, transport", [(500, 200), (200, 503)])
+async def test_image_send_rejects_contradictory_status(explicit, transport):
+    """Explicit and transport statuses that disagree never confirm delivery."""
+    room_id = "!room:example.org"
+    client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
+    response = confirmed_send(room_id)
+    response.http_status = explicit
+    response.transport_response = SimpleNamespace(status=transport)
+    client.room_send.return_value = response
+    with pytest.raises(ImageUploadError, match="not confirmed"):
+        await send_image(client, room_id, FakePngImage())
+    client.room_send.assert_awaited_once()
+
+
 async def test_direct_image_send_refuses_plaintext_in_encrypted_room():
     client = _encrypted_room_client(None)
     response = SimpleNamespace(content_uri="mxc://example.org/plain")

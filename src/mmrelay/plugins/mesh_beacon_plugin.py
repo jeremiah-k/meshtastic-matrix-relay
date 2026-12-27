@@ -20,7 +20,6 @@ from nio import (
     RoomMessageEmote,
     RoomMessageNotice,
     RoomMessageText,
-    RoomSendError,
 )
 from pubsub import pub
 
@@ -582,7 +581,12 @@ class Plugin(BasePlugin):
         longname: str | None,
         meshnet_name: str | None,
     ) -> bool:
-        """Capture actionable decoded Mesh Beacon invitations."""
+        """Capture actionable decoded Mesh Beacon invitations.
+
+        A Matrix room is recorded in the beacon's announced rooms only when
+        the announcement send proves an accepted event id; an unconfirmed
+        send is retried on a later beacon from the same node.
+        """
         _ = formatted_message, meshnet_name
         decoded = packet.get("decoded")
         if not isinstance(decoded, Mapping) or not _is_mesh_beacon_portnum(
@@ -652,6 +656,11 @@ class Plugin(BasePlugin):
             return True
 
         body = self._announcement_text(record)
+        # A room is recorded as announced only when the send response proves
+        # an accepted event id; an unconfirmed send stays retryable so a
+        # later beacon from the node announces again.
+        from mmrelay.matrix.outbound import accepted_event_id
+
         changed = False
         for room_id in rooms:
             with self._history_lock:
@@ -666,9 +675,11 @@ class Plugin(BasePlugin):
                     "Failed to announce Mesh Beacon in Matrix room %s", room_id
                 )
                 continue
-            if isinstance(response, RoomSendError) or response is None:
+            if accepted_event_id(response, room_id) is None:
                 self.logger.warning(
-                    "Failed to announce Mesh Beacon in Matrix room %s", room_id
+                    "Failed to announce Mesh Beacon in Matrix room %s: "
+                    "send was not confirmed",
+                    room_id,
                 )
                 continue
             with self._history_lock:

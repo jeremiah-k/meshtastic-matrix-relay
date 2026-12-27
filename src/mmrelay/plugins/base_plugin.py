@@ -763,7 +763,7 @@ class BasePlugin(ABC):
                                relation so Matrix clients render it as a reply to that event.
 
         Returns:
-            The Matrix client's `room_send` response (`RoomSendResponse` or `RoomSendError`) exactly as returned by the SDK, or `None` if the Matrix client could not be obtained or if the room's encryption state could not be proven for a safe send (no message is sent on that refusal).
+            The Matrix client's `room_send` response exactly as returned by the SDK whenever a send was attempted — including a `RoomSendError` or a success-shaped response over a non-2xx status, which callers must classify themselves (see `mmrelay.matrix.outbound.accepted_event_id`) before logging success, storing mappings, or replaying — or `None` if the Matrix client could not be obtained or if the room's encryption state could not be proven for a safe send (no message is sent on that refusal, so no response exists to return).
         """
         from mmrelay.matrix.outbound import (
             OutboundPolicyError,

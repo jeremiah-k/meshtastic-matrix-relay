@@ -48,6 +48,55 @@ def _confirm_plaintext(client, room_id):
     mmrelay.matrix_utils.matrix_client = client
 
 
+@patch("mmrelay.plugins.mesh_relay_plugin.config")
+@patch("mmrelay.matrix_utils.connect_matrix")
+async def test_mesh_relay_keeps_consumption_true_without_delivery_claim(
+    mock_connect, mock_config
+):
+    """An attempted but unconfirmed send stays consumed and claims no delivery."""
+    plugin = Plugin()
+    plugin.logger = MagicMock()
+    plugin.strip_raw = MagicMock(side_effect=lambda x: x)
+    mock_matrix_client = MagicMock()
+    mock_matrix_client.room_send = AsyncMock(
+        return_value=SimpleNamespace(event_id="$unconfirmed")
+    )
+    _confirm_plaintext(mock_matrix_client, TEST_ROOM_ID_1)
+    mock_connect.return_value = mock_matrix_client
+
+    mock_config.get.return_value = [{"meshtastic_channel": 0, "id": TEST_ROOM_ID_1}]
+
+    packet = {
+        "decoded": {"portnum": TEXT_MESSAGE_APP, "text": "test"},
+        "channel": 0,
+    }
+
+    result = await plugin.handle_meshtastic_message(
+        packet, "formatted_message", "longname", "meshnet_name"
+    )
+
+    # The send was attempted, so the packet stays consumed: returning False
+    # would let the built-in relay send it again as a duplicate plaintext
+    # message.
+    assert result is True
+    mock_matrix_client.room_send.assert_awaited_once()
+    # The unconfirmed send produces a diagnostic that claims no delivery.
+    unconfirmed_logs = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if call.args and "not confirmed" in str(call.args)
+    ]
+    assert unconfirmed_logs
+    delivered_logs = [
+        call
+        for call in (
+            plugin.logger.info.call_args_list + plugin.logger.debug.call_args_list
+        )
+        if call.args and ("Sent" in str(call.args) or "delivered" in str(call.args))
+    ]
+    assert not delivered_logs
+
+
 class TestMeshRelayPlugin(unittest.TestCase):
     """Test cases for the mesh relay plugin."""
 

@@ -10,7 +10,6 @@ from aiohttp import ClientError
 from nio import (
     AsyncClient,
     RoomSendError,
-    RoomSendResponse,
     UploadError,
     UploadResponse,
 )
@@ -212,7 +211,11 @@ async def send_room_image(
     Confirm the active room state immediately before sending. Encrypted rooms
     require complete attachment metadata; plaintext rooms require a plaintext
     upload. Callers uploading separately must confirm state before uploading as
-    well. Only a confirmed room-send response counts as success.
+    well. Delivery counts as confirmed only when the send response proves an
+    accepted event id through the shared outbound predicate
+    (`mmrelay.matrix.outbound.accepted_event_id`); a typed error, a foreign
+    room, a malformed id, or a success-shaped non-2xx body raises
+    ImageUploadError.
 
     Parameters:
         client (AsyncClient): Matrix client used to send the message.
@@ -277,29 +280,15 @@ async def send_room_image(
             # A transport failure cannot establish whether the send reached
             # the server. Never turn it into a refusal or retry it here.
             raise ImageUploadError("Image delivery was not confirmed") from exc
-        http_status = getattr(
-            getattr(send_response, "transport_response", None), "status", None
-        )
-        if not (
-            isinstance(send_response, RoomSendResponse)
-            and send_response.room_id == room_id
-            and isinstance(send_response.event_id, str)
-            and send_response.event_id.startswith("$")
-            and 2 <= len(send_response.event_id) <= 255
-            and send_response.event_id.isascii()
-            and send_response.event_id.isprintable()
-            and " " not in send_response.event_id
-            and type(http_status) is int
-            and 200 <= http_status < 300
-        ):
-            if isinstance(send_response, RoomSendError):
-                facade.logger.error(
-                    "Image delivery to room %s was not confirmed (%s): %r",
-                    room_id,
-                    send_response.status_code,
-                    send_response.message,
-                )
-                raise ImageUploadError(send_response)
+        if isinstance(send_response, RoomSendError):
+            facade.logger.error(
+                "Image delivery to room %s was not confirmed (%s): %r",
+                room_id,
+                send_response.status_code,
+                send_response.message,
+            )
+            raise ImageUploadError(send_response)
+        if outbound.accepted_event_id(send_response, room_id) is None:
             facade.logger.error(
                 "Image delivery to room %s was not confirmed (%s)",
                 room_id,

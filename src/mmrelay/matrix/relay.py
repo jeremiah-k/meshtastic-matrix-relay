@@ -12,7 +12,11 @@ from nio import RoomSendError
 
 import mmrelay.matrix_utils as facade
 from mmrelay.matrix.canonical_outbound import render_matrix_relay_content
-from mmrelay.matrix.outbound import OutboundPolicyError, confirmed_room_encryption
+from mmrelay.matrix.outbound import (
+    OutboundPolicyError,
+    accepted_event_id,
+    confirmed_room_encryption,
+)
 
 __all__ = [
     "_get_e2ee_error_message",
@@ -185,7 +189,7 @@ async def matrix_relay(
     """
     Relay a Meshtastic-originated message into a Matrix room and optionally persist a Meshtastic↔Matrix mapping.
 
-    Formats the provided Meshtastic text for Matrix (plain and HTML/quoted forms as appropriate), sends it to the specified Matrix room with the chosen msgtype, and when message storage is enabled, records a mapping from the Meshtastic message to the created Matrix event to support cross-network replies and reactions. The function respects room encryption/E2EE constraints and logs send/storage failures without raising.
+    Formats the provided Meshtastic text for Matrix (plain and HTML/quoted forms as appropriate), sends it to the specified Matrix room with the chosen msgtype, and when message storage is enabled, records a mapping from the Meshtastic message to the created Matrix event to support cross-network replies and reactions. The success log, the stored mapping, and pruning run only when the send response proves an accepted Matrix event id; an unconfirmed send is logged as a failure and stores nothing. The function respects room encryption/E2EE constraints and logs send/storage failures without raising.
 
     Parameters:
         room_id (str): Matrix room ID or alias to send the message into.
@@ -345,16 +349,26 @@ async def matrix_relay(
             )
 
             if response is None:
+                # The send loop returns None both for a policy refusal before
+                # any attempt (already logged with its reason) and for
+                # exhausted retries, so this diagnostic must not claim that
+                # retries happened.
                 facade.logger.error(
-                    f"Failed to send message to Matrix room {room_id} after all retry attempts. "
+                    f"Failed to send message to Matrix room {room_id}. "
                     f"Message may be lost."
                 )
                 return
 
+            event_id = accepted_event_id(response, room_id)
+            if event_id is None:
+                facade.logger.error(
+                    "Send to Matrix room %s was not confirmed; message may be lost",
+                    room_id,
+                )
+                return
+
             facade.logger.info(f"Sent inbound radio message to matrix room: {room_id}")
-            event_id = getattr(response, "event_id", None)
-            if event_id:
-                facade.logger.debug(f"Message event_id: {event_id}")
+            facade.logger.debug(f"Message event_id: {event_id}")
 
         except facade.NIO_COMM_EXCEPTIONS:
             facade.logger.exception(f"Error sending message to Matrix room {room_id}")
@@ -364,21 +378,19 @@ async def matrix_relay(
             storage_enabled
             and meshtastic_id is not None
             and not emote
-            and getattr(response, "event_id", None) is not None
+            and event_id is not None
         ):
             try:
-                event_id = getattr(response, "event_id", None)
-                if isinstance(event_id, str):
-                    await facade.async_store_message_map(
-                        meshtastic_id,
-                        event_id,
-                        room_id,
-                        meshtastic_text if meshtastic_text else message,
-                        meshtastic_meshnet=relay_meshnet_name,
-                    )
-                    facade.logger.debug(
-                        f"Stored message map for meshtastic_id: {meshtastic_id}"
-                    )
+                await facade.async_store_message_map(
+                    meshtastic_id,
+                    event_id,
+                    room_id,
+                    meshtastic_text if meshtastic_text else message,
+                    meshtastic_meshnet=relay_meshnet_name,
+                )
+                facade.logger.debug(
+                    f"Stored message map for meshtastic_id: {meshtastic_id}"
+                )
 
                 if msgs_to_keep > 0:
                     await facade.async_prune_message_map(msgs_to_keep)

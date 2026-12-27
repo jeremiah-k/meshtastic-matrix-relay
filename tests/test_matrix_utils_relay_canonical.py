@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomGetStateEventError
+from nio import RoomGetStateEventError, RoomSendResponse
 
 import mmrelay.matrix_utils
 from mmrelay.matrix.canonical_ingress import canonicalize_matrix_event
@@ -227,6 +227,13 @@ def _absent_encryption_event(room_id):
     return response
 
 
+def _confirmed_send(room_id):
+    """Build a typed, confirmed room-send response the SDK returns on 2xx."""
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=200)
+    return response
+
+
 @pytest.mark.asyncio
 async def test_matrix_relay_uses_canonical_renderer_without_second_matrix_client():
     from mmrelay.matrix_utils import matrix_relay
@@ -234,7 +241,7 @@ async def test_matrix_relay_uses_canonical_renderer_without_second_matrix_client
     client = MagicMock()
     client.rooms = {ROOM: SimpleNamespace(encrypted=False)}
     client.user_id = BOT
-    client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent"))
+    client.room_send = AsyncMock(return_value=_confirmed_send(ROOM))
     # The relay's encryption proof needs a server-proven plaintext answer
     # from the active client before it may send.
     client.room_get_state_event = AsyncMock(return_value=_absent_encryption_event(ROOM))

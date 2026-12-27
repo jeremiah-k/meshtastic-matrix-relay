@@ -729,7 +729,8 @@ async def test_matrix_relay_store_and_prune_message_map(
 
     mock_client = MagicMock()
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
-    mock_client.room_send = AsyncMock(return_value=MagicMock(event_id="$event123"))
+    # Only an accepted event id may be stored, so the send must look confirmed.
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$event123"))
     mock_client.room_get_state_event = AsyncMock(
         return_value=_absent_encryption_event("!room:matrix.org")
     )
@@ -777,7 +778,8 @@ async def test_matrix_relay_store_failure_logs(
 
     mock_client = MagicMock()
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
-    mock_client.room_send = AsyncMock(return_value=MagicMock(event_id="$event123"))
+    # Storage runs only for an accepted event id, so the send must look confirmed.
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$event123"))
     mock_client.room_get_state_event = AsyncMock(
         return_value=_absent_encryption_event("!room:matrix.org")
     )
@@ -2178,4 +2180,150 @@ async def test_send_matrix_message_with_retry_refusal_returns_none():
     )
 
     assert result is None
+    mock_client.room_send.assert_not_awaited()
+
+
+def _confirmed_send(event_id, room_id="!room:matrix.org", status=200):
+    """Build a typed, confirmed room-send response the SDK returns on 2xx."""
+    response = nio.RoomSendResponse(event_id, room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+@patch("mmrelay.matrix_utils.connect_matrix")
+@patch("mmrelay.matrix_utils.get_interaction_settings")
+@patch("mmrelay.matrix_utils.message_storage_enabled", return_value=True)
+@patch("mmrelay.matrix_utils.logger")
+async def test_matrix_relay_maps_only_accepted_event_id_once(
+    mock_logger, _mock_storage_enabled, mock_get_interactions, mock_connect_matrix
+):
+    """Only an accepted event id is logged as sent, mapped, and pruned — once."""
+    mock_get_interactions.return_value = {"reactions": True, "replies": False}
+    config = {
+        "meshtastic": {"meshnet_name": "TestMesh"},
+        "database": {"msg_map": {"msgs_to_keep": 1}},
+        "matrix_rooms": [{"id": "!room:matrix.org", "meshtastic_channel": 0}],
+    }
+
+    # A send whose first attempt timed out but whose retry carried the
+    # accepted event id stores exactly one mapping row.
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_send = AsyncMock(
+        side_effect=[asyncio.TimeoutError(), _confirmed_send("$retried-once")]
+    )
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_connect_matrix.return_value = mock_client
+
+    with (
+        patch("mmrelay.matrix_utils.config", config),
+        patch(
+            "mmrelay.matrix_utils.async_store_message_map", new_callable=AsyncMock
+        ) as mock_store,
+        patch(
+            "mmrelay.matrix_utils.async_prune_message_map", new_callable=AsyncMock
+        ) as mock_prune,
+        patch("mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock),
+    ):
+        await matrix_relay(
+            room_id="!room:matrix.org",
+            message="Hello Matrix",
+            longname="Alice",
+            shortname="A",
+            meshnet_name="TestMesh",
+            portnum=1,
+            meshtastic_id=123,
+        )
+
+    mock_store.assert_awaited_once()
+    assert mock_store.await_args.args[1] == "$retried-once"
+    mock_prune.assert_awaited_once_with(1)
+
+    # A success-shaped non-2xx body is unconfirmed: no map, no prune, and no
+    # success log.
+    phantom = _confirmed_send("$phantom", status=503)
+    unconfirmed_client = MagicMock()
+    unconfirmed_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    unconfirmed_client.room_send = AsyncMock(return_value=phantom)
+    unconfirmed_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = unconfirmed_client
+    mock_connect_matrix.return_value = unconfirmed_client
+    mock_logger.reset_mock()
+
+    with (
+        patch("mmrelay.matrix_utils.config", config),
+        patch(
+            "mmrelay.matrix_utils.async_store_message_map", new_callable=AsyncMock
+        ) as mock_store,
+        patch(
+            "mmrelay.matrix_utils.async_prune_message_map", new_callable=AsyncMock
+        ) as mock_prune,
+    ):
+        await matrix_relay(
+            room_id="!room:matrix.org",
+            message="Hello Matrix",
+            longname="Alice",
+            shortname="A",
+            meshnet_name="TestMesh",
+            portnum=1,
+            meshtastic_id=123,
+        )
+
+    mock_store.assert_not_awaited()
+    mock_prune.assert_not_awaited()
+    assert not any(
+        "Sent inbound radio message" in str(call.args)
+        for call in mock_logger.info.call_args_list
+    )
+
+
+@patch("mmrelay.matrix_utils.connect_matrix")
+@patch("mmrelay.matrix_utils.get_interaction_settings")
+@patch("mmrelay.matrix_utils.message_storage_enabled", return_value=False)
+@patch("mmrelay.matrix_utils.logger")
+async def test_matrix_relay_policy_refusal_logs_one_diagnostic_without_retry_claim(
+    mock_logger, _mock_storage_enabled, mock_get_interactions, mock_connect_matrix
+):
+    """A policy refusal yields one refusal diagnostic and no retry-attempts claim."""
+    mock_get_interactions.return_value = {"reactions": False, "replies": False}
+
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=True)}
+    mock_client.e2ee_enabled = True
+    mock_client.olm = None
+    mock_client.room_send = AsyncMock()
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_connect_matrix.return_value = mock_client
+
+    config = {
+        "meshtastic": {"meshnet_name": "mesh"},
+        "matrix_rooms": [{"id": "!room:matrix.org", "meshtastic_channel": 0}],
+    }
+    with patch("mmrelay.matrix_utils.config", config):
+        await matrix_relay(
+            "!room:matrix.org",
+            "radio",
+            "Long",
+            "Short",
+            "mesh",
+            0,
+        )
+
+    refusal_logs = [
+        call
+        for call in mock_logger.error.call_args_list
+        if call.args and "Refusing to send message to room" in str(call.args[0])
+    ]
+    assert len(refusal_logs) == 1
+    retry_claims = [
+        call
+        for call in mock_logger.error.call_args_list
+        if call.args and "retry attempts" in str(call.args)
+    ]
+    assert not retry_claims
     mock_client.room_send.assert_not_awaited()

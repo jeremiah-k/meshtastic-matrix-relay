@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientConnectionError
-from nio import RoomGetStateEventError
+from nio import RoomGetStateEventError, RoomSendResponse
 
 import mmrelay.matrix_utils
 from mmrelay.matrix import outbound
@@ -248,3 +248,73 @@ async def test_flag_flip_to_encrypted_during_read_requires_e2ee():
         await confirmed_room_encryption(client, ROOM_ID)
 
     assert exc.value.reason == "e2ee_unavailable"
+
+
+def with_status(response, status):
+    """Attach a transport reply status like the SDK's parsed room-send answer."""
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def test_accepted_event_id_rejects_bad_shapes():
+    """Only a typed, confirmed send response proves an accepted event id.
+
+    The helper import stays inside the test so this file remains collectible
+    while the acceptance predicate does not exist yet.
+    """
+    from mmrelay.matrix.outbound import accepted_event_id
+
+    assert accepted_event_id(RoomSendResponse("$ok", ROOM_ID), ROOM_ID) is None
+    assert (
+        accepted_event_id(with_status(RoomSendResponse("$ok", ROOM_ID), 503), ROOM_ID)
+        is None
+    )
+    assert (
+        accepted_event_id(with_status(RoomSendResponse("$ok", ROOM_ID), 200), ROOM_ID)
+        == "$ok"
+    )
+    assert accepted_event_id(None, ROOM_ID) is None
+    assert (
+        accepted_event_id(
+            SimpleNamespace(
+                event_id="$ok",
+                room_id=ROOM_ID,
+                transport_response=SimpleNamespace(status=200),
+            ),
+            ROOM_ID,
+        )
+        is None
+    )
+    assert (
+        accepted_event_id(
+            with_status(RoomSendResponse("$ok", "!other:example.org"), 200), ROOM_ID
+        )
+        is None
+    )
+    for bad_id in ("", "$", "$bad id", "$bad\nid", "$é", 123, "$" + "x" * 255):
+        assert (
+            accepted_event_id(
+                with_status(RoomSendResponse(bad_id, ROOM_ID), 200), ROOM_ID
+            )
+            is None
+        )
+    long_id = "$" + "x" * 254
+    assert (
+        accepted_event_id(with_status(RoomSendResponse(long_id, ROOM_ID), 200), ROOM_ID)
+        == long_id
+    )
+
+
+def test_accepted_event_id_rejects_contradictory_status():
+    """Explicit and transport statuses that disagree are conflicting evidence."""
+    from mmrelay.matrix.outbound import accepted_event_id
+
+    response = RoomSendResponse("$ok", ROOM_ID)
+    response.http_status = 500
+    response.transport_response = SimpleNamespace(status=200)
+    assert accepted_event_id(response, ROOM_ID) is None
+
+    flipped = RoomSendResponse("$ok", ROOM_ID)
+    flipped.http_status = 200
+    flipped.transport_response = SimpleNamespace(status=503)
+    assert accepted_event_id(flipped, ROOM_ID) is None

@@ -93,6 +93,66 @@ def test_real_provider_sends_restored_session_and_plaintext_message(
     )
 
 
+def test_real_sdk_room_send_acceptance_requires_typed_2xx(tmp_path: Path) -> None:
+    """The real parser turns a success-shaped 503 body into RoomSendResponse.
+
+    ``AsyncClient.create_matrix_response`` leaves a parsed success response
+    without an explicit ``http_status`` and keeps the transport reply, so a
+    success-shaped body over 503 is a ``RoomSendResponse`` carrying a 503
+    transport status. ``accepted_event_id`` must accept the parsed 200
+    response and reject the 503 one — never fake-only parsing evidence.
+    """
+    run_sdk(
+        """
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, RoomSendResponse
+
+        import mmrelay.matrix_utils  # facade must load before matrix.outbound
+        from mmrelay.matrix.outbound import accepted_event_id
+
+        async def main():
+            client = AsyncClient("https://matrix.example.com")
+            client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+            room_id = "!sdk:example.com"
+            evidence = {}
+            try:
+                for label, status, body in (
+                    ("confirmed", 200, {"event_id": "$sdk-confirmed"}),
+                    ("phantom", 503, {"event_id": "$sdk-phantom"}),
+                ):
+                    transport = SimpleNamespace(
+                        status=status,
+                        content_type="application/json",
+                        content_disposition=None,
+                        json=AsyncMock(return_value=dict(body)),
+                    )
+                    parsed = await client.create_matrix_response(
+                        RoomSendResponse, transport, (room_id,)
+                    )
+                    evidence[label] = {
+                        "type": type(parsed).__name__,
+                        "event_id": parsed.event_id,
+                        "explicit_http_status": getattr(parsed, "http_status", None),
+                        "accepted": accepted_event_id(parsed, room_id),
+                    }
+            finally:
+                await client.close()
+            assert evidence["confirmed"]["type"] == "RoomSendResponse"
+            assert evidence["confirmed"]["explicit_http_status"] is None
+            assert evidence["confirmed"]["accepted"] == "$sdk-confirmed"
+            assert evidence["phantom"]["type"] == "RoomSendResponse"
+            assert evidence["phantom"]["accepted"] is None
+            print(json.dumps(evidence))
+        asyncio.run(main())
+    """,
+        tmp_path,
+    )
+
+
 def test_real_sdk_room_get_state_event_404_shape_matches_policy_contract(
     tmp_path: Path,
 ) -> None:

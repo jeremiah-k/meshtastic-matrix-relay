@@ -779,6 +779,33 @@ class TestBasePlugin(unittest.TestCase):
 
         asyncio.run(run_test())
 
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_send_matrix_message_preserves_raw_response(self, mock_connect_matrix):
+        """An attempted send returns the raw response even when unconfirmed.
+
+        The public contract returns whatever the SDK produced — including a
+        success-shaped non-2xx body or an error — so callers can classify the
+        result themselves; the plugin must not swallow it into ``None``.
+        """
+        plugin = MockPlugin()
+        plugin.logger = MagicMock()
+        mock_matrix_client = AsyncMock()
+        raw_response = MagicMock(
+            event_id="$maybe",
+            transport_response=SimpleNamespace(status=503),
+        )
+        mock_matrix_client.room_send = AsyncMock(return_value=raw_response)
+        _confirm_plaintext(mock_matrix_client, "!room:matrix.org")
+        mock_connect_matrix.return_value = mock_matrix_client
+
+        async def run_test() -> None:
+            result = await plugin.send_matrix_message("!room:matrix.org", "Test")
+
+            self.assertIs(result, raw_response)
+            mock_matrix_client.room_send.assert_awaited_once()
+
+        asyncio.run(run_test())
+
     def test_strip_raw_method(self):
         """
         Test that the strip_raw method removes the 'raw' field from a packet dictionary if present.

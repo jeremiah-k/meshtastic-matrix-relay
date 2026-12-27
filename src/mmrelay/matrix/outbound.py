@@ -1,4 +1,4 @@
-"""Confirmed room-encryption proof for in-repo outbound text sends.
+"""Confirmed room-encryption proof and send acceptance for outbound traffic.
 
 Ordinary ``m.room.message`` sends must not trust a local snapshot of a
 room's encryption state: an event that arrived after the relay's last
@@ -10,6 +10,11 @@ E2EE plus ``olm`` for encrypted rooms) so text senders can fail closed
 the same way. Callers raise nothing themselves: the helper refuses by
 raising :class:`OutboundPolicyError`, whose ``reason`` is a stable,
 content-free class safe for diagnostics.
+
+The module also holds the single acceptance predicate for room-send
+responses: :func:`accepted_event_id` returns the event id only when a
+typed response proves the homeserver accepted the send, so callers can
+distinguish a delivered message from a merely attempted one.
 """
 
 from __future__ import annotations
@@ -18,7 +23,7 @@ import asyncio
 from typing import Any
 
 from aiohttp import ClientError
-from nio import AsyncClient, RoomGetStateEventError
+from nio import AsyncClient, RoomGetStateEventError, RoomSendResponse
 
 import mmrelay.matrix_utils as facade
 from mmrelay.constants.network import MATRIX_ROOM_SEND_TIMEOUT
@@ -26,8 +31,12 @@ from mmrelay.matrix.response import http_status
 
 __all__ = [
     "OutboundPolicyError",
+    "accepted_event_id",
     "confirmed_room_encryption",
 ]
+
+_EVENT_ID_MIN_LENGTH = 2
+_EVENT_ID_MAX_LENGTH = 255
 
 _OUTBOUND_COMM_EXCEPTIONS: tuple[type[BaseException], ...] = (
     *facade.NIO_COMM_EXCEPTIONS,
@@ -139,3 +148,36 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
             "e2ee_unavailable", "Encrypted room requires working Matrix E2EE"
         )
     return encrypted
+
+
+def accepted_event_id(response: object, room_id: str) -> str | None:
+    """Return the event id a room-send response proves accepted, or ``None``.
+
+    Acceptance requires a typed ``RoomSendResponse`` for the exact room whose
+    ``event_id`` is a printable-ASCII ``$``-prefixed string of 2..255
+    characters without spaces, and whose hard HTTP status — read through
+    :func:`mmrelay.matrix.response.http_status`, so an explicit
+    ``http_status`` contradicting the transport status is conflicting
+    evidence — is a plain integer in 2xx. A ``RoomSendError``, a bare
+    object, a foreign room, a malformed or absent id, or a success-shaped
+    non-2xx body returns ``None``: the send is unconfirmed, and callers must
+    not log success, store mappings, prune, or replay it.
+    """
+    if not isinstance(response, RoomSendResponse):
+        return None
+    if getattr(response, "room_id", None) != room_id:
+        return None
+    event_id = getattr(response, "event_id", None)
+    if (
+        not isinstance(event_id, str)
+        or not event_id.startswith("$")
+        or not _EVENT_ID_MIN_LENGTH <= len(event_id) <= _EVENT_ID_MAX_LENGTH
+        or not event_id.isascii()
+        or not event_id.isprintable()
+        or " " in event_id
+    ):
+        return None
+    status = http_status(response)
+    if type(status) is not int or not 200 <= status <= 299:
+        return None
+    return event_id
