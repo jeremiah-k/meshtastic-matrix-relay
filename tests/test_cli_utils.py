@@ -7,6 +7,7 @@ that provide consistent command references across the application.
 
 import asyncio
 import ssl
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -590,6 +591,50 @@ class TestHandleMatrixError:
         assert result is True
         mock_logger.warning.assert_any_call(
             "Server logout failed due to invalid token (already logged out?), proceeding with local cleanup."
+        )
+
+    @patch("mmrelay.cli_utils._get_logger")
+    def test_handle_matrix_error_5xx_beats_forbidden_errcode(self, mock_get_logger):
+        """A hard 5xx is a server error even when the errcode says forbidden."""
+        from mmrelay.cli_utils import NioLoginError, _handle_matrix_error
+
+        mock_logger = MagicMock()
+        mock_get_logger.return_value = mock_logger
+
+        error = MagicMock(spec=NioLoginError)
+        error.status_code = "M_FORBIDDEN"
+        error.errcode = None
+        error.http_status = 503
+        error.transport_response = SimpleNamespace(status=503)
+
+        result = _handle_matrix_error(error, "Password verification")
+        assert result is True
+        mock_logger.error.assert_any_call(
+            "Password verification failed: Matrix server error."
+        )
+
+    @patch("mmrelay.cli_utils._get_logger")
+    def test_handle_matrix_error_conflicting_statuses_are_not_credentials(
+        self, mock_get_logger
+    ):
+        """Conflicting hard statuses must not classify as invalid credentials."""
+        from mmrelay.cli_utils import NioLoginError, _handle_matrix_error
+
+        mock_logger = MagicMock()
+        mock_get_logger.return_value = mock_logger
+
+        error = MagicMock(spec=NioLoginError)
+        error.status_code = "M_FORBIDDEN"
+        error.errcode = None
+        error.http_status = 503
+        error.transport_response = SimpleNamespace(status=403)
+
+        result = _handle_matrix_error(error, "Password verification")
+        assert result is True
+        logged = [str(call.args[0]) for call in mock_logger.error.call_args_list]
+        assert not any("Invalid credentials" in line for line in logged)
+        assert any(
+            "Password verification failed: M_FORBIDDEN" in line for line in logged
         )
 
     @patch("mmrelay.cli_utils._get_logger")

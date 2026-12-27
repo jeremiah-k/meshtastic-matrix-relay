@@ -130,6 +130,7 @@ from mmrelay.constants.network import (
     HTTP_STATUS_UNAUTHORIZED,
 )
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 
 logger: logging.Logger | None = None
 
@@ -452,32 +453,35 @@ def _handle_matrix_error(
 
     # Handle specific Matrix-nio exceptions
     if isinstance(error, (LoginError, LogoutError)):
-        errcode = getattr(error, "errcode", None)
         status_code = getattr(error, "status_code", None)
-        status_text = (
-            str(status_code).strip().lower() if status_code is not None else ""
-        )
         raw_message_obj = getattr(error, "message", None)
         raw_message = (
             str(raw_message_obj).strip() if raw_message_obj is not None else ""
         )
-        message_text = raw_message.lower()
-        parsed_status_code: int | None = None
+        legacy_status: int | None = None
         if status_code is not None:
             try:
-                parsed_status_code = int(status_code)
+                legacy_status = int(status_code)
             except (TypeError, ValueError):
-                parsed_status_code = None
+                legacy_status = None
+        status_conflict = http_status_conflict(error)
+        hard_status = http_status(error)
+        effective_status = (
+            None
+            if status_conflict
+            else (hard_status if hard_status is not None else legacy_status)
+        )
+        errcode = None if status_conflict else matrix_errcode(error)
 
-        if (
-            errcode == MATRIX_ERRCODE_FORBIDDEN
-            or parsed_status_code in (HTTP_STATUS_UNAUTHORIZED, HTTP_STATUS_FORBIDDEN)
-            or "forbidden" in status_text
-            or "forbidden" in message_text
+        # The hard HTTP status class wins: a 5xx is a server error even when
+        # the errcode or message text says forbidden.
+        if effective_status is not None and effective_status in HTTP_SERVER_ERROR_CODES:
+            error_category = "server"
+        elif errcode == MATRIX_ERRCODE_FORBIDDEN or effective_status in (
+            HTTP_STATUS_UNAUTHORIZED,
+            HTTP_STATUS_FORBIDDEN,
         ):
             error_category = "credentials"
-        elif parsed_status_code in HTTP_SERVER_ERROR_CODES:
-            error_category = "server"
         else:
             error_category = "other"
             error_detail = raw_message or str(

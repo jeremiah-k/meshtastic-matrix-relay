@@ -228,3 +228,58 @@ def test_installed_mindroom_nio_parses_attachment_room_state_evidence() -> None:
         timeout=30,
     )  # nosec B603
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_real_login_error_keeps_http_status_separate() -> None:
+    """A real SDK parse keeps the integer HTTP status distinct from the errcode."""
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, LoginError, SyncError
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                transport = SimpleNamespace(
+                    status=503, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_FORBIDDEN", "error": "Invalid password",
+                    }}),
+                )
+                login_error = await client.create_matrix_response(LoginError, transport)
+                assert isinstance(login_error, LoginError), login_error
+                assert login_error.status_code == "M_FORBIDDEN"
+                assert type(login_error.http_status) is int
+                assert login_error.http_status == 503
+                assert login_error.transport_response is transport
+
+                sync_error = await client.create_matrix_response(SyncError, transport)
+                assert isinstance(sync_error, SyncError), sync_error
+                assert sync_error.status_code == "M_FORBIDDEN"
+                assert sync_error.http_status == 503
+
+                from mmrelay.matrix.response import http_status, matrix_errcode
+                assert http_status(login_error) == 503
+                assert matrix_errcode(login_error) == "M_FORBIDDEN"
+                assert http_status(sync_error) == 503
+                assert matrix_errcode(sync_error) == "M_FORBIDDEN"
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout

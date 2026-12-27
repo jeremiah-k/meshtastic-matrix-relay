@@ -7,6 +7,7 @@ and various error handling branches.
 import asyncio
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -435,6 +436,131 @@ async def test_login_matrix_bot_m_forbidden_status(
         "Authentication failed" in str(call.args[0])
         for call in mock_logger.error.call_args_list
     )
+
+
+@pytest.mark.asyncio
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils.logger")
+async def test_login_message_treats_503_forbidden_as_server_error(
+    mock_logger, mock_async_client, mock_ssl
+):
+    """A hostile 503 carrying M_FORBIDDEN must read as a server error, not bad credentials."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.access_token = None
+    mock_response.status_code = "M_FORBIDDEN"
+    mock_response.message = "M_FORBIDDEN"
+    mock_response.http_status = 503
+    mock_response.transport_response = SimpleNamespace(status=503)
+    mock_client.login = AsyncMock(return_value=mock_response)
+    mock_client.close = AsyncMock()
+    mock_async_client.return_value = mock_client
+
+    with (
+        patch("mmrelay.matrix_utils.config_module.load_config", return_value={}),
+        patch(
+            "mmrelay.matrix_utils._resolve_credentials_save_path",
+            return_value=TEST_CREDS_PATH,
+        ),
+        patch("mmrelay.matrix_utils.is_e2ee_enabled", return_value=False),
+    ):
+        result = await login_matrix_bot(
+            homeserver="https://matrix.org",
+            username="@bot:matrix.org",
+            password="password",
+            logout_others=False,
+            config_for_paths={},
+        )
+
+    assert result is False
+    logged = [str(call.args[0]) for call in mock_logger.error.call_args_list]
+    assert any("server error" in line.lower() for line in logged)
+    assert not any("invalid username or password" in line.lower() for line in logged)
+    assert not any(line.startswith("HTTP status code:") for line in logged)
+
+
+@pytest.mark.asyncio
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils.logger")
+async def test_login_message_treats_conflicting_http_statuses_as_unknown(
+    mock_logger, mock_async_client, mock_ssl
+):
+    """Conflicting hard statuses must not be classified as bad credentials."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.access_token = None
+    mock_response.status_code = "M_FORBIDDEN"
+    mock_response.message = "M_FORBIDDEN"
+    mock_response.http_status = 503
+    mock_response.transport_response = SimpleNamespace(status=403)
+    mock_client.login = AsyncMock(return_value=mock_response)
+    mock_client.close = AsyncMock()
+    mock_async_client.return_value = mock_client
+
+    with (
+        patch("mmrelay.matrix_utils.config_module.load_config", return_value={}),
+        patch(
+            "mmrelay.matrix_utils._resolve_credentials_save_path",
+            return_value=TEST_CREDS_PATH,
+        ),
+        patch("mmrelay.matrix_utils.is_e2ee_enabled", return_value=False),
+    ):
+        result = await login_matrix_bot(
+            homeserver="https://matrix.org",
+            username="@bot:matrix.org",
+            password="password",
+            logout_others=False,
+            config_for_paths={},
+        )
+
+    assert result is False
+    logged = [str(call.args[0]) for call in mock_logger.error.call_args_list]
+    assert any("Login failed for unknown reason." in line for line in logged)
+    assert not any("invalid username or password" in line.lower() for line in logged)
+    assert not any("server error" in line.lower() for line in logged)
+
+
+@pytest.mark.asyncio
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils.logger")
+async def test_login_message_ignores_malformed_http_status(
+    mock_logger, mock_async_client, mock_ssl
+):
+    """A non-integer http_status is not hard evidence; the errcode still classifies."""
+    mock_client = MagicMock()
+    mock_response = MagicMock()
+    mock_response.access_token = None
+    mock_response.status_code = "M_FORBIDDEN"
+    mock_response.message = "M_FORBIDDEN"
+    mock_response.http_status = "503"
+    mock_client.login = AsyncMock(return_value=mock_response)
+    mock_client.close = AsyncMock()
+    mock_async_client.return_value = mock_client
+
+    with (
+        patch("mmrelay.matrix_utils.config_module.load_config", return_value={}),
+        patch(
+            "mmrelay.matrix_utils._resolve_credentials_save_path",
+            return_value=TEST_CREDS_PATH,
+        ),
+        patch("mmrelay.matrix_utils.is_e2ee_enabled", return_value=False),
+    ):
+        result = await login_matrix_bot(
+            homeserver="https://matrix.org",
+            username="@bot:matrix.org",
+            password="password",
+            logout_others=False,
+            config_for_paths={},
+        )
+
+    assert result is False
+    logged = [str(call.args[0]) for call in mock_logger.error.call_args_list]
+    assert any("Authentication failed" in line for line in logged)
+    assert not any("server error" in line.lower() for line in logged)
+    assert not any(line.startswith("HTTP status code:") for line in logged)
 
 
 @pytest.mark.asyncio

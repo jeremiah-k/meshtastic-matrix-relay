@@ -27,6 +27,7 @@ from mmrelay.constants.messages import (
     DISPLAY_NAME_DEFAULT_LENGTH,
     MAX_TRUNCATION_LENGTH,
 )
+from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 
 __all__ = [
     "_first_nonblank_str",
@@ -42,6 +43,29 @@ __all__ = [
     "get_meshtastic_prefix",
     "get_matrix_prefix",
 ]
+
+# Matrix errcodes map to the same wording as their canonical HTTP status;
+# used only when no hard HTTP status evidence is available.
+MATRIX_ERRCODE_DIAGNOSTIC_MESSAGES: dict[str, str] = {
+    "M_FORBIDDEN": "Access forbidden - check user permissions",
+    "M_LIMIT_EXCEEDED": "Rate limited - too many requests",
+    "M_UNKNOWN_TOKEN": "Authentication failed - invalid or expired credentials",
+}
+
+
+def _http_status_message(status_code: int) -> str:
+    """Return the user-facing diagnostic message for an HTTP status code."""
+    if status_code == 401:
+        return "Authentication failed - invalid or expired credentials"
+    if status_code == 403:
+        return "Access forbidden - check user permissions"
+    if status_code == 404:
+        return "Server not found - check homeserver URL"
+    if status_code == 429:
+        return "Rate limited - too many requests"
+    if status_code >= 500:
+        return f"Server error (HTTP {status_code}) - the Matrix server is experiencing issues"
+    return f"HTTP error {status_code}"
 
 
 def _first_nonblank_str(*values: Any) -> str | None:
@@ -210,10 +234,10 @@ def _get_detailed_matrix_error_message(matrix_response: Any) -> str:
     """
     Summarize a Matrix SDK response or error into a short, user-facing message.
 
-    Accepts a bytes/bytearray, string, or an object exposing attributes such as `message`, `status_code`, or `transport_response`, and returns a concise, actionable description suitable for logs or user feedback (examples: authentication failure, forbidden access, rate limiting, server error, or a generic network/connectivity issue). The function prefers explicit message or HTTP status information when available, falls back to a safe string representation, and avoids exposing unhelpful object reprs or HTML fragments.
+    Accepts a bytes/bytearray, string, or an object exposing attributes such as `message`, `status_code`, `http_status`, or `transport_response`, and returns a concise, actionable description suitable for logs or user feedback (examples: authentication failure, forbidden access, rate limiting, server error, or a generic network/connectivity issue). The function prefers an explicit message when available, then classifies typed evidence in order: the hard HTTP status (`http_status`/`transport_response.status`), the Matrix `M_*` errcode, and finally a legacy numeric `status_code` as an advisory fallback; it falls back to a safe string representation and avoids exposing unhelpful object reprs, HTML fragments, or secret-bearing bodies.
 
     Parameters:
-        matrix_response: The response or error to summarize. May be raw bytes, a human-readable string, or an exception/response object with `message`, `status_code`, or `transport_response` attributes.
+        matrix_response: The response or error to summarize. May be raw bytes, a human-readable string, or an exception/response object with `message`, `status_code`, `http_status`, or `transport_response` attributes.
 
     Returns:
         A short descriptive error string (e.g., "Authentication failed - invalid or expired credentials", "Access forbidden - check user permissions", "Rate limited - too many requests", "Server error (HTTP <code>) - the Matrix server is experiencing issues", or "Network connectivity issue or server unreachable").
@@ -262,27 +286,29 @@ def _get_detailed_matrix_error_message(matrix_response: Any) -> str:
                     return "Network connectivity issue or server unreachable"
             if isinstance(message, str):
                 return message
+        # Hard HTTP status evidence wins over errcode and body-derived
+        # classification, so a hostile 5xx carrying M_FORBIDDEN is never
+        # read as bad credentials.
+        hard_status = http_status(matrix_response)
+        if hard_status is not None:
+            return _http_status_message(hard_status)
+        if http_status_conflict(matrix_response):
+            # Explicit and transport statuses disagree; treat the typed
+            # evidence as untrusted rather than classifying from either.
+            return "Network connectivity issue or server unreachable"
+        errcode = matrix_errcode(matrix_response)
+        if errcode is not None:
+            errcode_message = MATRIX_ERRCODE_DIAGNOSTIC_MESSAGES.get(errcode)
+            if errcode_message is not None:
+                return errcode_message
         status_code_attr = getattr(matrix_response, "status_code", None)
         if status_code_attr:
-            status_code = status_code_attr
-            # Handle if status_code is not an int
+            # Legacy numeric status_code values are advisory diagnostics only.
             try:
-                status_code = int(status_code)
+                status_code = int(status_code_attr)
             except (ValueError, TypeError):
                 return "Network connectivity issue or server unreachable"
-
-            if status_code == 401:
-                return "Authentication failed - invalid or expired credentials"
-            elif status_code == 403:
-                return "Access forbidden - check user permissions"
-            elif status_code == 404:
-                return "Server not found - check homeserver URL"
-            elif status_code == 429:
-                return "Rate limited - too many requests"
-            elif status_code >= 500:
-                return f"Server error (HTTP {status_code}) - the Matrix server is experiencing issues"
-            else:
-                return f"HTTP error {status_code}"
+            return _http_status_message(status_code)
         elif hasattr(matrix_response, "transport_response"):
             # Check for transport-level errors
             transport = getattr(matrix_response, "transport_response", None)
