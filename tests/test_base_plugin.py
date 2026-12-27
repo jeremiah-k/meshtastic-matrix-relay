@@ -19,13 +19,18 @@ import os
 import sqlite3
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 import schedule
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from nio import RoomGetStateEventError
+
+import mmrelay.matrix_utils
 from mmrelay.constants.config import CONFIG_KEY_REQUIRE_BOT_MENTION
 from mmrelay.constants.database import DEFAULT_MAX_DATA_ROWS_PER_NODE_BASE
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
@@ -33,6 +38,19 @@ from mmrelay.constants.formats import MATRIX_SUPPRESS_KEY
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY
 from mmrelay.constants.plugins import DEFAULT_PLUGIN_PRIORITY
 from mmrelay.plugins.base_plugin import BasePlugin
+
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
+
+
+def _confirm_plaintext(client, room_id):
+    """Register the client as active with a server-proven plaintext room."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+    client.room_get_state_event = AsyncMock(return_value=response)
+    mmrelay.matrix_utils.matrix_client = client
 
 
 class MockPlugin(BasePlugin):
@@ -692,10 +710,11 @@ class TestBasePlugin(unittest.TestCase):
         """
         Test that the send_matrix_message method sends a message to the specified Matrix room using the Matrix client.
 
-        Verifies that the Matrix client's room_send method is called with the correct room ID and message type.
+        Verifies that the Matrix client's room_send method is called with the correct room ID and message type, and that the existing per-device trust flag is preserved after the encryption proof.
         """
         plugin = MockPlugin()
         mock_matrix_client = AsyncMock()
+        _confirm_plaintext(mock_matrix_client, "!room:matrix.org")
         mock_connect_matrix.return_value = mock_matrix_client
 
         async def run_test() -> None:
@@ -714,6 +733,49 @@ class TestBasePlugin(unittest.TestCase):
                 call_args.kwargs["message_type"], MATRIX_EVENT_TYPE_ROOM_MESSAGE
             )
             self.assertIs(call_args.kwargs["ignore_unverified_devices"], True)
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_send_matrix_message_refusal_returns_none_without_send(
+        self, mock_connect_matrix
+    ):
+        """A room whose encryption state cannot be proven is never sent to."""
+        plugin = MockPlugin()
+        plugin.logger = MagicMock()
+        mock_matrix_client = AsyncMock()
+        mock_matrix_client.rooms = {"!room:matrix.org": SimpleNamespace(encrypted=True)}
+        mock_matrix_client.e2ee_enabled = True
+        mock_matrix_client.olm = None
+        mock_connect_matrix.return_value = mock_matrix_client
+        mmrelay.matrix_utils.matrix_client = mock_matrix_client
+
+        async def run_test() -> None:
+            result = await plugin.send_matrix_message(
+                "!room:matrix.org", "Test message"
+            )
+
+            self.assertIsNone(result)
+            mock_matrix_client.room_send.assert_not_awaited()
+            plugin.logger.error.assert_called()
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_send_matrix_message_returns_raw_sdk_response(self, mock_connect_matrix):
+        """On a send, the plugin returns the SDK response object itself."""
+        plugin = MockPlugin()
+        plugin.logger = MagicMock()
+        mock_matrix_client = AsyncMock()
+        raw_response = MagicMock(event_id="$sent")
+        mock_matrix_client.room_send = AsyncMock(return_value=raw_response)
+        _confirm_plaintext(mock_matrix_client, "!room:matrix.org")
+        mock_connect_matrix.return_value = mock_matrix_client
+
+        async def run_test() -> None:
+            result = await plugin.send_matrix_message("!room:matrix.org", "Test")
+
+            self.assertIs(result, raw_response)
 
         asyncio.run(run_test())
 
@@ -1041,6 +1103,7 @@ class TestBasePlugin(unittest.TestCase):
         plugin = MockPlugin()
         mock_client = AsyncMock()
         mock_client.room_send.side_effect = RuntimeError("Send failed")
+        _confirm_plaintext(mock_client, "!room:matrix.org")
         mock_connect_matrix.return_value = mock_client
 
         async def run_test() -> None:
@@ -1506,6 +1569,7 @@ class TestBasePlugin(unittest.TestCase):
     def test_send_matrix_message_formatted(self, mock_connect):
         """send_matrix_message with formatted=True should include HTML content."""
         mock_client = AsyncMock()
+        _confirm_plaintext(mock_client, "!room:matrix.org")
         mock_connect.return_value = mock_client
 
         async def run_test() -> None:
@@ -1523,6 +1587,7 @@ class TestBasePlugin(unittest.TestCase):
     def test_send_matrix_message_includes_reply_relation(self, mock_connect):
         """send_matrix_message should attach m.relates_to when replying."""
         mock_client = AsyncMock()
+        _confirm_plaintext(mock_client, "!room:matrix.org")
         mock_connect.return_value = mock_client
 
         async def run_test() -> None:

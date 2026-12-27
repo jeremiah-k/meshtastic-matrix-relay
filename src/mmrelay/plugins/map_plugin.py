@@ -728,6 +728,20 @@ class Plugin(BasePlugin):
                 )
             except ImageUploadError:
                 self.logger.exception("Failed to send map image")
+                from mmrelay.matrix.outbound import (
+                    OutboundPolicyError,
+                    confirmed_room_encryption,
+                )
+
+                try:
+                    await confirmed_room_encryption(matrix_client, room.room_id)
+                except OutboundPolicyError as exc:
+                    self.logger.error(
+                        "Suppressing map failure notice for room %s: %s",
+                        room.room_id,
+                        exc.reason,
+                    )
+                    return True
                 await matrix_client.room_send(
                     room_id=room.room_id,
                     message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,

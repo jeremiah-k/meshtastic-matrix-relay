@@ -15,11 +15,20 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomSendResponse
+from nio import RoomGetStateEventError, RoomSendResponse
 
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.constants.messages import PORTNUM_TEXT_MESSAGE_APP
 from mmrelay.matrix_utils import matrix_relay
+
+
+def _confirm_plaintext(client, room_id):
+    """Register a server-proven plaintext answer for the room on the client."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.room_get_state_event = AsyncMock(return_value=response)
 
 
 class MockEncryptedRoom:
@@ -152,17 +161,22 @@ class TestE2EEEncryption:
             )
         }
         mock_client = framework.create_mock_client(rooms=rooms)
+        # The encryption proof requires working E2EE for an encrypted room
+        # and the client to be the active one.
+        mock_client.e2ee_enabled = True
+        mock_client.olm = object()
         mock_connect_matrix.return_value = mock_client
 
         # Send message to encrypted room
-        await matrix_relay(
-            room_id="!encrypted:example.org",
-            message="Test message",
-            longname="Test User",
-            shortname="TU",
-            meshnet_name="TestNet",
-            portnum=PORTNUM_TEXT_MESSAGE_APP,
-        )
+        with patch("mmrelay.matrix_utils.matrix_client", mock_client):
+            await matrix_relay(
+                room_id="!encrypted:example.org",
+                message="Test message",
+                longname="Test User",
+                shortname="TU",
+                meshnet_name="TestNet",
+                portnum=PORTNUM_TEXT_MESSAGE_APP,
+            )
 
         # Verify encryption parameters
         call_args, kwargs = framework.verify_encryption_parameters(
@@ -201,17 +215,21 @@ class TestE2EEEncryption:
             "!unencrypted:example.org": MockUnencryptedRoom("!unencrypted:example.org")
         }
         mock_client = framework.create_mock_client(rooms=rooms)
+        # Plaintext requires the server to confirm the encryption event is
+        # absent, and the client to be the active one.
+        _confirm_plaintext(mock_client, "!unencrypted:example.org")
         mock_connect_matrix.return_value = mock_client
 
         # Send message to unencrypted room
-        await matrix_relay(
-            room_id="!unencrypted:example.org",
-            message="Test message",
-            longname="Test User",
-            shortname="TU",
-            meshnet_name="TestNet",
-            portnum=PORTNUM_TEXT_MESSAGE_APP,
-        )
+        with patch("mmrelay.matrix_utils.matrix_client", mock_client):
+            await matrix_relay(
+                room_id="!unencrypted:example.org",
+                message="Test message",
+                longname="Test User",
+                shortname="TU",
+                meshnet_name="TestNet",
+                portnum=PORTNUM_TEXT_MESSAGE_APP,
+            )
 
         # Verify encryption parameters (should still use ignore_unverified=True based on current implementation)
         call_args, kwargs = framework.verify_encryption_parameters(
@@ -315,6 +333,9 @@ class TestE2EEIntegration:
 
         # Create mock client with E2EE setup
         mock_client = framework.create_mock_client(should_upload_keys=True)
+        # The encryption proof requires working E2EE for an encrypted room.
+        mock_client.e2ee_enabled = True
+        mock_client.olm = object()
         mock_global_client.return_value = mock_client
 
         # Mock E2EE setup steps

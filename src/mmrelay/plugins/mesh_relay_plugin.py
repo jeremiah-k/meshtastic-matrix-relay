@@ -141,6 +141,8 @@ class Plugin(BasePlugin):
 
         Normalizes and prepares the incoming Meshtastic packet and, if the packet's channel is mapped in the plugin configuration, sends a Matrix message that contains a JSON-serialized `meshtastic_packet` and a marker (`mmrelay_suppress`) identifying it as a bridged packet.
 
+        The target room's encryption state is proven before sending. On a preflight refusal nothing is sent, but the packet still counts as consumed so the built-in relay cannot send it again as a duplicate plaintext message.
+
         Parameters:
             packet: Raw Meshtastic packet (dict, JSON string, or other) to be normalized and relayed.
             formatted_message (str): Human-readable text derived from the packet (informational; not used for routing).
@@ -148,7 +150,7 @@ class Plugin(BasePlugin):
             meshnet_name (str): Name of the mesh network (informational).
 
         Returns:
-            True if the packet was sent to a mapped Matrix room, False otherwise.
+            True if the packet was consumed by this plugin (sent, or refused by the encryption policy without a send), False otherwise.
         """
         # Keep parameter names for keyword-arg compatibility in tests and plugin API.
         # Unused for routing in this plugin.
@@ -185,6 +187,23 @@ class Plugin(BasePlugin):
                 channel,
             )
             return False
+
+        from mmrelay.matrix.outbound import (
+            OutboundPolicyError,
+            confirmed_room_encryption,
+        )
+
+        try:
+            await confirmed_room_encryption(matrix_client, target_room_id)
+        except OutboundPolicyError as exc:
+            self.logger.error(
+                "Refusing mesh relay to room %s: %s",
+                target_room_id,
+                exc.reason,
+            )
+            # Stay consumed: returning False would let the built-in relay
+            # send this packet again as a duplicate plaintext message.
+            return True
 
         await matrix_client.room_send(
             room_id=target_room_id,

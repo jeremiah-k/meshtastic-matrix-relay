@@ -12,6 +12,7 @@ from nio import RoomSendError
 
 import mmrelay.matrix_utils as facade
 from mmrelay.matrix.canonical_outbound import render_matrix_relay_content
+from mmrelay.matrix.outbound import OutboundPolicyError, confirmed_room_encryption
 
 __all__ = [
     "_get_e2ee_error_message",
@@ -68,46 +69,26 @@ async def _send_matrix_message_with_retry(
     """
     Send a message to a Matrix room, retrying on transient failures with exponential backoff.
 
-    This function will not send to an encrypted room if the client has E2EE disabled; in that case it returns `None`. It retries on transient errors such as timeouts and network/transport exceptions.
+    Every attempt first proves the room's encryption state through the shared outbound policy; a refusal raises no retry and sends nothing, returning `None`. It retries on transient errors such as timeouts and network/transport exceptions.
 
     Parameters:
         matrix_client: The Matrix AsyncClient instance used to send the message.
         room_id: The Matrix room ID to send the message to.
         content: The message content dictionary to pass to the Matrix `room_send` API.
         max_retries: Maximum number of retry attempts (default 3).
-        base_delay: Initial backoff delay in seconds (used to compute exponential backoff).
+        base_delay: Initial delay in seconds (used to compute exponential backoff).
         max_delay: Maximum backoff delay in seconds.
         transaction_id: Optional Matrix transaction ID to reuse across retries for idempotent send semantics.
 
     Returns:
-        The response object returned by the client's send call on success, `None` if sending was blocked due to E2EE being disabled for an encrypted room or if all retries are exhausted.
+        The response object returned by the client's send call on success, `None` if the encryption proof refuses the send or if all retries are exhausted.
     """
     rng = secrets.SystemRandom()
     stable_transaction_id = transaction_id or f"mmrelay-{secrets.token_hex(16)}"
 
     for attempt in range(max_retries + 1):
         try:
-            room = (
-                matrix_client.rooms.get(room_id)
-                if matrix_client and hasattr(matrix_client, "rooms")
-                else None
-            )
-
-            if (
-                room
-                and getattr(room, "encrypted", False)
-                and not getattr(matrix_client, "e2ee_enabled", False)
-            ):
-                room_name = getattr(room, "display_name", room_id)
-                error_message = await _get_e2ee_error_message()
-                facade.logger.error(
-                    f"BLOCKED: Cannot send message to encrypted room '{room_name}' ({room_id})"
-                )
-                facade.logger.error(f"Reason: {error_message}")
-                facade.logger.info(
-                    "Tip: Run 'mmrelay config check' to validate your E2EE setup"
-                )
-                return None
+            await confirmed_room_encryption(matrix_client, room_id)
 
             response = await asyncio.wait_for(
                 matrix_client.room_send(
@@ -119,6 +100,13 @@ async def _send_matrix_message_with_retry(
                 ),
                 timeout=facade.MATRIX_ROOM_SEND_TIMEOUT,
             )
+        except OutboundPolicyError as exc:
+            facade.logger.error(
+                "Refusing to send message to room %s: %s",
+                room_id,
+                exc.reason,
+            )
+            return None
         except asyncio.TimeoutError:
             if attempt < max_retries:
                 delay = _retry_backoff_delay(attempt, base_delay, max_delay)

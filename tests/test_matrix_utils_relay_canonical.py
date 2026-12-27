@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from nio import RoomGetStateEventError
 
+import mmrelay.matrix_utils
 from mmrelay.matrix.canonical_ingress import canonicalize_matrix_event
 from tests.helpers import InlineExecutorLoop
 
@@ -216,6 +218,15 @@ ROOM = "!mesh:example.org"
 BOT = "@relay:example.org"
 
 
+def _absent_encryption_event(room_id):
+    """Build the room-specific typed 404 the SDK returns for absent state."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    return response
+
+
 @pytest.mark.asyncio
 async def test_matrix_relay_uses_canonical_renderer_without_second_matrix_client():
     from mmrelay.matrix_utils import matrix_relay
@@ -224,6 +235,10 @@ async def test_matrix_relay_uses_canonical_renderer_without_second_matrix_client
     client.rooms = {ROOM: SimpleNamespace(encrypted=False)}
     client.user_id = BOT
     client.room_send = AsyncMock(return_value=SimpleNamespace(event_id="$sent"))
+    # The relay's encryption proof needs a server-proven plaintext answer
+    # from the active client before it may send.
+    client.room_get_state_event = AsyncMock(return_value=_absent_encryption_event(ROOM))
+    mmrelay.matrix_utils.matrix_client = client
     with (
         patch(
             "mmrelay.matrix_utils.connect_matrix",

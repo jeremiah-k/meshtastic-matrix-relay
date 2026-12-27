@@ -1,0 +1,250 @@
+"""Direct tests for the shared outbound room-encryption proof."""
+
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+from aiohttp import ClientConnectionError
+from nio import RoomGetStateEventError
+
+import mmrelay.matrix_utils
+from mmrelay.matrix import outbound
+from mmrelay.matrix.outbound import OutboundPolicyError, confirmed_room_encryption
+
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
+
+ROOM_ID = "!room:matrix.org"
+
+_WORKING_OLM = object()
+
+
+def _active_client(encrypted=None, *, e2ee_enabled=True, olm=_WORKING_OLM):
+    """Build a mock client registered as the active Matrix client."""
+    client = MagicMock()
+    if encrypted is None:
+        client.rooms = {}
+    else:
+        client.rooms = {ROOM_ID: SimpleNamespace(encrypted=encrypted)}
+    client.e2ee_enabled = e2ee_enabled
+    client.olm = olm
+    client.room_get_state_event = AsyncMock(return_value=None)
+    mmrelay.matrix_utils.matrix_client = client
+    return client
+
+
+def _absent_encryption_event(room_id=ROOM_ID):
+    """Build the room-specific typed 404 produced by the SDK for absent state."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    return response
+
+
+async def test_accepts_cached_encrypted_room_without_state_query():
+    """A boolean cached encrypted flag is never downgraded and skips the query."""
+    client = _active_client(encrypted=True)
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is True
+    client.room_get_state_event.assert_not_awaited()
+
+
+async def test_accepts_typed_404_plaintext_with_single_state_read():
+    """A typed 404 for the same room proves plaintext with one state read."""
+    client = _active_client(encrypted=False)
+    client.room_get_state_event = AsyncMock(return_value=_absent_encryption_event())
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is False
+    client.room_get_state_event.assert_awaited_once_with(ROOM_ID, "m.room.encryption")
+
+
+async def test_accepts_transport_only_404_evidence():
+    """Transport-status 404 evidence is read through the shared status helper."""
+    client = _active_client(encrypted=False)
+    state = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, ROOM_ID
+    )
+    state.transport_response = SimpleNamespace(status=404)
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is False
+
+
+async def test_raises_for_encrypted_room_without_olm():
+    """An encrypted room without an Olm machine refuses with e2ee_unavailable."""
+    client = _active_client(encrypted=True, olm=None)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "e2ee_unavailable"
+
+
+async def test_raises_for_encrypted_room_without_e2ee():
+    """An encrypted room with E2EE disabled refuses with e2ee_unavailable."""
+    client = _active_client(encrypted=True, e2ee_enabled=False)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "e2ee_unavailable"
+
+
+async def test_raises_for_unknown_cached_state():
+    """A non-boolean cached flag is unknown state and fails closed."""
+    client = _active_client(encrypted="maybe")
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unknown_state"
+
+
+async def test_raises_when_room_missing_from_client_rooms():
+    """A room absent from client.rooms fails closed, including after a join."""
+    client = _active_client()
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unknown_state"
+
+
+async def test_raises_when_client_is_not_active():
+    """A superseded client cannot vouch for a room's encryption state."""
+    client = _active_client(encrypted=False)
+    client.room_get_state_event = AsyncMock(return_value=_absent_encryption_event())
+    mmrelay.matrix_utils.matrix_client = MagicMock()
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "inactive_client"
+
+
+async def test_raises_for_conflicting_explicit_and_transport_status():
+    """Differing explicit and transport statuses reject the plaintext proof."""
+    client = _active_client(encrypted=False)
+    state = _absent_encryption_event()
+    state.http_status = 500
+    state.transport_response = SimpleNamespace(status=404)
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "plaintext_unproven"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    ["wrong_room", "wrong_errcode", "wrong_http_status", "not_an_error"],
+)
+async def test_rejects_state_answers_that_do_not_prove_plaintext(mutation):
+    """Only the room's own typed 404 authorizes plaintext; anything else refuses."""
+    client = _active_client(encrypted=False)
+    state = _absent_encryption_event()
+    if mutation == "wrong_room":
+        state = _absent_encryption_event("!other:matrix.org")
+    elif mutation == "wrong_errcode":
+        state = RoomGetStateEventError.from_dict(
+            {"errcode": "M_UNKNOWN", "error": "Event not found"}, ROOM_ID
+        )
+        state.http_status = 404
+    elif mutation == "wrong_http_status":
+        state.http_status = 500
+    else:
+        state = SimpleNamespace(content={"algorithm": "m.megolm.v1.aes-sha2"})
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "plaintext_unproven"
+
+
+async def test_wraps_transport_errors_during_state_read():
+    """A transport failure during the state read fails closed."""
+    client = _active_client(encrypted=False)
+    client.room_get_state_event = AsyncMock(side_effect=ClientConnectionError("lost"))
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unconfirmable_state"
+
+
+async def test_bounds_the_state_read_with_the_send_timeout(monkeypatch):
+    """The state read cannot outlive MATRIX_ROOM_SEND_TIMEOUT."""
+    monkeypatch.setattr(outbound, "MATRIX_ROOM_SEND_TIMEOUT", 0.05)
+    client = _active_client(encrypted=False)
+
+    async def hang(*_args, **_kwargs):
+        await asyncio.sleep(5)
+
+    client.room_get_state_event = hang
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unconfirmable_state"
+
+
+async def test_recheck_after_query_rejects_replaced_client():
+    """A client replaced while the state read was in flight cannot carry the decision."""
+    client = _active_client(encrypted=False)
+
+    async def replace_active(*_args, **_kwargs):
+        mmrelay.matrix_utils.matrix_client = MagicMock()
+        return _absent_encryption_event()
+
+    client.room_get_state_event = replace_active
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "inactive_client"
+
+
+async def test_flag_flip_to_encrypted_during_read_takes_encrypted_path():
+    """A cached flag flipping to True during the read lands on the encrypted branch.
+
+    The post-read re-read must observe the flip: the helper returns True for a
+    now-encrypted room with working E2EE instead of trusting the typed 404 for
+    the plaintext path.
+    """
+    client = _active_client(encrypted=False)
+
+    async def flip_during_read(*_args, **_kwargs):
+        client.rooms[ROOM_ID].encrypted = True
+        return _absent_encryption_event()
+
+    client.room_get_state_event = AsyncMock(side_effect=flip_during_read)
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is True
+    client.room_get_state_event.assert_awaited_once()
+
+
+async def test_flag_flip_to_encrypted_during_read_requires_e2ee():
+    """A mid-read flip to encrypted still demands working E2EE for the send."""
+    client = _active_client(encrypted=False, olm=None)
+
+    async def flip_during_read(*_args, **_kwargs):
+        client.rooms[ROOM_ID].encrypted = True
+        return _absent_encryption_event()
+
+    client.room_get_state_event = AsyncMock(side_effect=flip_during_read)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "e2ee_unavailable"

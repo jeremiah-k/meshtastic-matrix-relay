@@ -1304,6 +1304,13 @@ class TestMapPlugin:
 
             mock_matrix_client = MagicMock()
             mock_matrix_client.room_send = AsyncMock()
+            # The fallback notice now requires a proven plaintext room on the
+            # active client before it may be sent.
+            mock_matrix_client.rooms = {
+                "!test:example.com": SimpleNamespace(encrypted=False)
+            }
+            _confirm_plaintext(mock_matrix_client, "!test:example.com")
+            mmrelay.matrix_utils.matrix_client = mock_matrix_client
             mock_connect_matrix.return_value = mock_matrix_client
 
             mock_meshtastic_client = MagicMock()
@@ -1342,6 +1349,61 @@ class TestMapPlugin:
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:example.com", mock_event.event_id, "❌"
             )
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.send_image")
+    @patch("mmrelay.plugins.map_plugin.get_map")
+    @patch("mmrelay.plugins.map_plugin._connect_meshtastic_async")
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_map_fallback_notice_fails_closed_without_olm(
+        self,
+        mock_connect_matrix,
+        mock_connect_meshtastic_async,
+        mock_get_map,
+        mock_send_image,
+    ):
+        """An encrypted room without working E2EE must not receive the plaintext failure notice."""
+
+        async def run_test() -> None:
+            mock_room = MagicMock()
+            mock_room.room_id = "!test:example.com"
+            mock_event = MagicMock()
+            mock_event.body = "!map"
+
+            mock_matrix_client = MagicMock()
+            mock_matrix_client.rooms = {
+                "!test:example.com": SimpleNamespace(encrypted=True)
+            }
+            mock_matrix_client.e2ee_enabled = True
+            mock_matrix_client.olm = None
+            mock_matrix_client.room_send = AsyncMock()
+            mock_connect_matrix.return_value = mock_matrix_client
+            mmrelay.matrix_utils.matrix_client = mock_matrix_client
+
+            mock_meshtastic_client = MagicMock()
+            mock_meshtastic_client.nodes = {
+                "!nodeid": {
+                    "user": {"shortName": "Test"},
+                    "position": {
+                        "latitude": TEST_LAT_SF,
+                        "longitude": TEST_LON_SF,
+                        "precisionBits": 12,
+                    },
+                }
+            }
+            mock_connect_meshtastic_async.return_value = mock_meshtastic_client
+            mock_get_map.return_value = MagicMock()
+            mock_send_image.side_effect = ImageUploadError("upload failed")
+
+            with patch.object(self.plugin, "matches", return_value=True):
+                result = await self.plugin.handle_room_message(
+                    mock_room, mock_event, "!map"
+                )
+
+            assert result
+            mock_matrix_client.room_send.assert_not_awaited()
+            self.plugin.send_matrix_reaction.assert_not_awaited()
 
         asyncio.run(run_test())
 

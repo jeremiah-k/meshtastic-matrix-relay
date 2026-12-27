@@ -93,6 +93,64 @@ def test_real_provider_sends_restored_session_and_plaintext_message(
     )
 
 
+def test_real_sdk_room_get_state_event_404_shape_matches_policy_contract(
+    tmp_path: Path,
+) -> None:
+    """The SDK's parsed 404 for an absent m.room.encryption event carries every field the outbound proof requires.
+
+    The outbound helper refuses plaintext unless the state read is a typed
+    RoomGetStateEventError for the same room with status_code M_NOT_FOUND
+    and a consistent 404 HTTP status. This pins that shape against the real
+    SDK instead of the suite's doubles.
+    """
+    run_sdk(
+        """
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, RoomGetStateEventError
+
+        from mmrelay.matrix.response import http_status
+
+        async def main():
+            client = AsyncClient("https://matrix.example.com")
+            client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+            responses = [
+                SimpleNamespace(
+                    status=404,
+                    content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={"errcode": "M_NOT_FOUND", "error": "Event not found"}),
+                ),
+            ]
+
+            async def request(*args, **kwargs):
+                return responses.pop(0)
+
+            client.client_session = SimpleNamespace(request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False)
+            try:
+                room_id = "!sdk:example.com"
+                state = await client.room_get_state_event(room_id, "m.room.encryption")
+                assert isinstance(state, RoomGetStateEventError)
+                assert state.room_id == room_id
+                assert state.status_code == "M_NOT_FOUND"
+                assert http_status(state) == 404
+                print(json.dumps({
+                    "type": type(state).__name__,
+                    "room_id": state.room_id,
+                    "status_code": state.status_code,
+                    "http_status": http_status(state),
+                }))
+            finally:
+                await client.close()
+        asyncio.run(main())
+    """,
+        tmp_path,
+    )
+
+
 def test_real_provider_delivers_classic_sync_callbacks_in_order(tmp_path: Path) -> None:
     run_sdk(
         """

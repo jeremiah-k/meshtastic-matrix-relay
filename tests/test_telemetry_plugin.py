@@ -903,6 +903,9 @@ class TestTelemetryPlugin:
 
         mock_matrix_client = MagicMock()
         mock_matrix_client.room_send = AsyncMock()
+        mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=False)}
+        _confirm_plaintext(mock_matrix_client, "!r")
+        mmrelay.matrix_utils.matrix_client = mock_matrix_client
         mock_connect.return_value = mock_matrix_client
         mock_send.side_effect = ImageUploadError("fail")
 
@@ -937,6 +940,61 @@ class TestTelemetryPlugin:
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
                 )
+
+            asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    @patch("mmrelay.matrix_utils.send_image")
+    def test_telemetry_fallback_notice_fails_closed_without_olm(
+        self, mock_send, mock_connect
+    ):
+        """An encrypted room without working E2EE must not receive the plaintext failure notice."""
+        from mmrelay.matrix_utils import ImageUploadError
+
+        self.plugin.matches = MagicMock(return_value=True)
+        self.plugin.get_matching_matrix_command_with_args = MagicMock(
+            return_value=("batteryLevel", "")
+        )
+        self.plugin.get_data.return_value = []
+
+        mock_matrix_client = MagicMock()
+        mock_matrix_client.rooms = {"!r": SimpleNamespace(encrypted=True)}
+        mock_matrix_client.e2ee_enabled = True
+        mock_matrix_client.olm = None
+        mock_matrix_client.room_send = AsyncMock()
+        mock_connect.return_value = mock_matrix_client
+        mmrelay.matrix_utils.matrix_client = mock_matrix_client
+        mock_send.side_effect = ImageUploadError("fail")
+
+        with (
+            patch("mmrelay.matrix_utils.bot_user_id", "@bot:matrix.org"),
+            patch("mmrelay.matrix_utils.bot_user_name", "Bot"),
+            patch("mmrelay.plugins.telemetry_plugin.plt.xticks"),
+            patch("mmrelay.plugins.telemetry_plugin.plt.subplots") as mock_subplots,
+            patch("mmrelay.plugins.telemetry_plugin.Image") as mock_image_class,
+        ):
+            mock_fig = MagicMock()
+            mock_ax = MagicMock()
+            mock_subplots.return_value = (mock_fig, mock_ax)
+            mock_img = MagicMock()
+            mock_img.mode = "RGBA"
+            mock_image_class.open.return_value.__enter__ = MagicMock(
+                return_value=mock_img
+            )
+            mock_image_class.open.return_value.__exit__ = MagicMock(return_value=False)
+
+            async def run_test() -> None:
+                room = MagicMock()
+                room.room_id = "!r"
+                event = MagicMock()
+                event.body = "!batteryLevel"
+                event.source = {"content": {"formatted_body": ""}}
+                result = await self.plugin.handle_room_message(
+                    room, event, "!batteryLevel"
+                )
+                assert result
+                mock_matrix_client.room_send.assert_not_awaited()
+                self.plugin.send_matrix_reaction.assert_not_awaited()
 
             asyncio.run(run_test())
 

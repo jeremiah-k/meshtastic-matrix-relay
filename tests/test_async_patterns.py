@@ -444,11 +444,15 @@ class TestAsyncPatterns(unittest.TestCase):
             mock_client.room_send = AsyncMock(
                 return_value=MagicMock(event_id="$event123")
             )
-            mock_client.rooms = {}  # Add rooms attribute for E2EE compatibility
-
             # Mock room
             mock_room = MagicMock()
             mock_room.room_id = "!room1:matrix.org"
+            # An encrypted room with working E2EE: the relay's encryption
+            # proof requires known state and crypto before any room_send.
+            mock_room.encrypted = True
+            mock_client.e2ee_enabled = True
+            mock_client.olm = object()
+            mock_client.rooms = {"!room1:matrix.org": mock_room}
 
             with patch("mmrelay.matrix_utils.matrix_client", mock_client):
                 with patch(

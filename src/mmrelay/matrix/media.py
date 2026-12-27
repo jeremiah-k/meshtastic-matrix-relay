@@ -9,7 +9,6 @@ from typing import Any, cast
 from aiohttp import ClientError
 from nio import (
     AsyncClient,
-    RoomGetStateEventError,
     RoomSendError,
     RoomSendResponse,
     UploadError,
@@ -19,6 +18,8 @@ from PIL import Image
 
 import mmrelay.matrix_utils as facade
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
+from mmrelay.matrix import outbound
+from mmrelay.matrix.outbound import OutboundPolicyError
 
 __all__ = [
     "ImageUploadError",
@@ -125,72 +126,33 @@ def _image_mimetype(filename: str) -> str | None:
     return mimetype
 
 
-def _room_encryption_enabled(client: AsyncClient, room_id: str) -> bool:
-    """
-    Return whether the room requires encrypted attachments.
-
-    Reads the room's encryption flag from the client's joined-room state, and
-    only trusts that state when the client is the active one recorded by
-    connect_matrix: a room object held by any other client instance may be a
-    snapshot from a superseded connection. Raises ImageUploadError when the
-    client is not the active one or the state cannot be determined, so
-    callers fail closed instead of uploading plaintext into an encrypted
-    room.
-    """
-    if client is not facade.matrix_client:
-        facade.logger.error(
-            "Refusing image upload to %s: client is not the active Matrix client",
-            room_id,
-        )
-        raise ImageUploadError(
-            SimpleNamespace(message="Client is not the active Matrix client")
-        )
-    rooms = getattr(client, "rooms", None)
-    room = rooms.get(room_id) if isinstance(rooms, dict) else None
-    encrypted = getattr(room, "encrypted", None)
-    if not isinstance(encrypted, bool):
-        facade.logger.error(
-            "Room encryption state unavailable for %s; refusing image upload",
-            room_id,
-        )
-        raise ImageUploadError(
-            SimpleNamespace(message="Room encryption state unavailable")
-        )
-    return encrypted
+_MEDIA_REFUSAL_MESSAGES = {
+    "inactive_client": "Client is not the active Matrix client",
+    "unknown_state": "Room encryption state unavailable",
+    "unconfirmable_state": "Cannot confirm room encryption state",
+    "plaintext_unproven": "Cannot confirm plaintext room state",
+    "e2ee_unavailable": "Encrypted image requires working Matrix E2EE",
+}
 
 
 async def _confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
     """Confirm plaintext on the server before allowing an unencrypted upload.
 
+    Delegates the policy decision to the shared outbound proof and
+    translates refusals into the existing ImageUploadError contract.
     A newly joined room can be visible before its encryption event is applied.
     Do not wait for a sync here: image commands may run inside a sync callback.
     """
-    encrypted = _room_encryption_enabled(client, room_id)
-    if not encrypted:
-        try:
-            state = await client.room_get_state_event(room_id, "m.room.encryption")
-        except _MEDIA_COMM_EXCEPTIONS as exc:
-            raise ImageUploadError(
-                SimpleNamespace(message="Cannot confirm room encryption state")
-            ) from exc
-        encrypted = _room_encryption_enabled(client, room_id)
-        if not encrypted and not (
-            isinstance(state, RoomGetStateEventError)
-            and state.room_id == room_id
-            and state.status_code == "M_NOT_FOUND"
-            and getattr(state, "http_status", None) == 404
-        ):
-            raise ImageUploadError(
-                SimpleNamespace(message="Cannot confirm plaintext room state")
-            )
-    if encrypted and (
-        getattr(client, "e2ee_enabled", False) is not True
-        or getattr(client, "olm", None) is None
-    ):
+    try:
+        return await outbound.confirmed_room_encryption(client, room_id)
+    except OutboundPolicyError as exc:
         raise ImageUploadError(
-            SimpleNamespace(message="Encrypted image requires working Matrix E2EE")
-        )
-    return encrypted
+            SimpleNamespace(
+                message=_MEDIA_REFUSAL_MESSAGES.get(
+                    exc.reason, "Cannot confirm room encryption state"
+                )
+            )
+        ) from exc
 
 
 def _is_complete_encryption_info(encryption_info: Any) -> bool:
