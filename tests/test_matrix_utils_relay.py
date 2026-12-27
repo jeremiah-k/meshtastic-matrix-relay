@@ -3,6 +3,7 @@ import contextlib
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import nio
 import pytest
 
@@ -34,25 +35,50 @@ pytestmark = [
     pytest.mark.usefixtures("reset_matrix_utils_globals"),
 ]
 
-RoomSendError = nio.RoomSendError
 
+class RoomSendError(nio.RoomSendError):
+    """The suite's room-send error double carrying the real SDK field set.
 
-def _make_room_send_error(message="API error"):
-    obj = MagicMock(spec=RoomSendError)
-    obj.message = message
-    return obj
+    The in-process nio mock defines ``RoomSendError`` with only ``message``
+    and ``status_code``; this subclass adds the fields the installed SDK's
+    ``ErrorResponse`` parses — ``retry_after_ms``, ``soft_logout``,
+    ``room_id``, and the keyword-only ``http_status`` — so classification
+    tests construct real response shapes. Real-SDK parsing evidence,
+    including an integer ``retry_after_ms`` beyond float range arriving as
+    a Python ``int``, is proven separately by
+    tests/test_matrix_sdk_contracts.py::test_real_sdk_parse_of_beyond_float_retry_after_reaches_callback.
+    """
+
+    def __init__(
+        self,
+        message: str = "Room send error",
+        status_code: str | None = None,
+        retry_after_ms: int | None = None,
+        soft_logout: bool = False,
+        room_id: str = "",
+        *,
+        http_status: int | None = None,
+    ) -> None:
+        super().__init__(message, status_code=status_code)
+        self.retry_after_ms = retry_after_ms
+        self.soft_logout = soft_logout
+        self.room_id = room_id
+        self.http_status = http_status
 
 
 @pytest.mark.asyncio
 async def test_send_matrix_message_with_retry_api_error_then_success():
+    """A typed 5xx error retries once, then an accepted send is returned."""
     mock_client = MagicMock()
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
     mock_client.room_get_state_event = AsyncMock(
         return_value=_absent_encryption_event("!room:matrix.org")
     )
     mmrelay.matrix_utils.matrix_client = mock_client
-    error_response = _make_room_send_error("API error")
-    success_response = MagicMock(event_id="$event123")
+    error_response = RoomSendError(
+        "API error", status_code="M_UNKNOWN", http_status=503
+    )
+    success_response = _confirmed_send("$event123")
     call_count = 0
 
     async def _room_send_side_effect(**kwargs):
@@ -84,6 +110,7 @@ async def test_send_matrix_message_with_retry_api_error_then_success():
 
 @pytest.mark.asyncio
 async def test_send_matrix_message_with_retry_api_error_all_attempts():
+    """A persistent typed 5xx error exhausts all four bounded attempts."""
     mock_client = MagicMock()
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
     mock_client.room_get_state_event = AsyncMock(
@@ -91,7 +118,9 @@ async def test_send_matrix_message_with_retry_api_error_all_attempts():
     )
     mmrelay.matrix_utils.matrix_client = mock_client
     mock_client.room_send = AsyncMock(
-        return_value=_make_room_send_error("persistent error")
+        return_value=RoomSendError(
+            "persistent error", status_code="M_UNKNOWN", http_status=503
+        )
     )
 
     with (
@@ -917,7 +946,7 @@ async def test_send_matrix_message_with_retry_reuses_tx_id_across_retries(_mock_
         return_value=_absent_encryption_event("!room:matrix.org")
     )
     mmrelay.matrix_utils.matrix_client = mock_client
-    success_response = MagicMock(event_id="$event123")
+    success_response = _confirmed_send("$event123")
     mock_client.room_send = AsyncMock(
         side_effect=[asyncio.TimeoutError(), asyncio.TimeoutError(), success_response]
     )
@@ -940,6 +969,114 @@ async def test_send_matrix_message_with_retry_reuses_tx_id_across_retries(_mock_
     assert len(set(tx_ids)) == 1
     assert isinstance(tx_ids[0], str)
     assert tx_ids[0].startswith("mmrelay-")
+
+
+@pytest.mark.asyncio
+async def test_send_matrix_message_with_retry_connection_error_then_success():
+    """A raw dropped-connection error from room_send retries to an accepted send.
+
+    With MMRelay's production ``max_timeouts=0`` the SDK re-raises the raw
+    ``aiohttp.ClientConnectionError`` once its own retry limits are
+    exhausted; the send loop must classify it as transient and redeliver
+    under the same transaction id.
+    """
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    success_response = _confirmed_send("$event123")
+    mock_client.room_send = AsyncMock(
+        side_effect=[
+            aiohttp.ClientConnectionError("connection dropped"),
+            success_response,
+        ]
+    )
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock):
+        response = await _send_matrix_message_with_retry(
+            matrix_client=mock_client,
+            room_id="!room:matrix.org",
+            content={"msgtype": "m.text", "body": "Hello Matrix"},
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=0.1,
+        )
+
+    assert response is success_response
+    assert mock_client.room_send.await_count == 2
+    tx_ids = [
+        call.kwargs.get("tx_id") for call in mock_client.room_send.await_args_list
+    ]
+    assert len(set(tx_ids)) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_matrix_message_with_retry_server_disconnected_then_success():
+    """The SDK's dropped-connection class retries to an accepted send.
+
+    ``aiohttp.ServerDisconnectedError`` is the concrete error a closed
+    connection surfaces as; it subclasses ``ClientConnectionError`` and
+    must receive the same bounded retry under one transaction id.
+    """
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    success_response = _confirmed_send("$event456")
+    mock_client.room_send = AsyncMock(
+        side_effect=[aiohttp.ServerDisconnectedError(), success_response]
+    )
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock):
+        response = await _send_matrix_message_with_retry(
+            matrix_client=mock_client,
+            room_id="!room:matrix.org",
+            content={"msgtype": "m.text", "body": "Hello Matrix"},
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=0.1,
+        )
+
+    assert response is success_response
+    assert mock_client.room_send.await_count == 2
+    tx_ids = [
+        call.kwargs.get("tx_id") for call in mock_client.room_send.await_args_list
+    ]
+    assert len(set(tx_ids)) == 1
+
+
+@pytest.mark.asyncio
+async def test_send_matrix_message_with_retry_connection_error_exhausts_to_none():
+    """Persistent dropped connections exhaust the bounded budget and return None."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(
+        side_effect=aiohttp.ClientConnectionError("connection dropped")
+    )
+
+    with (
+        patch("mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock),
+        patch("mmrelay.matrix_utils.logger"),
+    ):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+            max_retries=3,
+            base_delay=0.01,
+            max_delay=0.1,
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 4
 
 
 @patch("mmrelay.matrix_utils.connect_matrix")
@@ -2141,7 +2278,7 @@ async def test_send_matrix_message_with_retry_returns_raw_sdk_response_after_pro
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
     mock_client.e2ee_enabled = True
     mock_client.olm = object()
-    raw_response = MagicMock(event_id="$event123")
+    raw_response = _confirmed_send("$event123")
     mock_client.room_send = AsyncMock(return_value=raw_response)
     mock_client.room_get_state_event = AsyncMock(
         return_value=_absent_encryption_event("!room:matrix.org")
@@ -2327,3 +2464,396 @@ async def test_matrix_relay_policy_refusal_logs_one_diagnostic_without_retry_cla
     ]
     assert not retry_claims
     mock_client.room_send.assert_not_awaited()
+
+
+# ============================================================================
+# Send retry classification, server cooldowns, and per-attempt authorization
+# ============================================================================
+
+
+sleep_calls: list[float] = []
+
+
+async def _record_sleep(seconds: float = 0.0) -> None:
+    """Stand in for asyncio.sleep, recording each requested delay."""
+    sleep_calls.append(seconds)
+
+
+async def sent_attempts(error: object) -> int:
+    """Run one retry-loop call whose first attempt fails with ``error``.
+
+    Any later attempt returns a confirmed send. The return value is the
+    number of ``room_send`` awaits, and every retry sleep is recorded in
+    ``sleep_calls``, which is cleared at the start of each call.
+    """
+    sleep_calls.clear()
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    responses = [error, _confirmed_send("$sent"), _confirmed_send("$sent")]
+
+    async def _first_error_then_confirmed(**kwargs):
+        return responses.pop(0) if responses else _confirmed_send("$sent")
+
+    mock_client.room_send = AsyncMock(side_effect=_first_error_then_confirmed)
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record_sleep):
+        await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+    return mock_client.room_send.await_count
+
+
+async def test_definitive_and_unknown_stop_without_retry():
+    assert (
+        await sent_attempts(
+            RoomSendError("denied", status_code="M_FORBIDDEN", http_status=403)
+        )
+        == 1
+    )
+    assert await sent_attempts(RoomSendError("unknown")) == 1
+
+
+async def test_retry_after_is_honored_or_stopped():
+    assert (
+        await sent_attempts(
+            RoomSendError(
+                "slow",
+                status_code="M_LIMIT_EXCEEDED",
+                http_status=429,
+                retry_after_ms=2500,
+            )
+        )
+        == 2
+    )
+    assert sleep_calls == [2.5]
+    assert (
+        await sent_attempts(
+            RoomSendError(
+                "too long",
+                status_code="M_LIMIT_EXCEEDED",
+                http_status=429,
+                retry_after_ms=40000,
+            )
+        )
+        == 1
+    )
+
+
+async def test_typed_503_retries_reuses_tx_id_across_attempts():
+    """A typed 503 retries to exhaustion on one stable transaction id."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(
+        return_value=RoomSendError(
+            "unavailable", status_code="M_UNKNOWN", http_status=503
+        )
+    )
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record_sleep):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 4
+    tx_ids = [
+        call.kwargs.get("tx_id") for call in mock_client.room_send.await_args_list
+    ]
+    assert len(set(tx_ids)) == 1
+    assert isinstance(tx_ids[0], str)
+    assert tx_ids[0].startswith("mmrelay-")
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _confirmed_send("$bad id"),
+        _confirmed_send("$"),
+        _confirmed_send("$event123", room_id="!foreign:matrix.org"),
+        _confirmed_send("$event123", status=503),
+    ],
+    ids=["malformed-id-space", "bare-$", "foreign-room", "success-over-503"],
+)
+async def test_unconfirmed_success_shapes_stop_without_retry(response):
+    """Invalid success-shaped results stop unconfirmed without replay.
+
+    A 2xx response with a malformed event id, a response for a foreign
+    room, and a success-shaped response over a 503 transport status are
+    not `RoomSendError`, so none of them is retried as transient: the
+    loop stops on the first attempt with one unconfirmed diagnostic.
+    """
+    sleep_calls.clear()
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=response)
+
+    with (
+        patch("mmrelay.matrix_utils.asyncio.sleep", _record_sleep),
+        patch("mmrelay.matrix_utils.logger") as mock_logger,
+    ):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 1
+    assert sleep_calls == []
+    diagnostics = [
+        call
+        for call in mock_logger.error.call_args_list
+        if call.args
+        and "was not confirmed by the response; not retrying" in str(call.args[0])
+    ]
+    assert len(diagnostics) == 1
+    assert "!room:matrix.org" in str(diagnostics[0].args)
+
+
+async def test_retry_after_beyond_float_range_stops_without_sleep():
+    """A non-negative integer cooldown without a float representation is over-cap."""
+    huge = int("9" * 400)
+    error = RoomSendError(
+        "huge", status_code="M_LIMIT_EXCEEDED", http_status=429, retry_after_ms=huge
+    )
+    assert await sent_attempts(error) == 1
+    assert sleep_calls == []
+
+
+async def test_over_cap_cooldown_on_final_attempt_logs_diagnostic():
+    """The over-cap cooldown diagnostic fires on the last attempt too.
+
+    Attempts one to three return a 429 with a cooldown inside the retry
+    cap and are honored exactly; the fourth attempt returns a 429 whose
+    cooldown exceeds the cap, so the loop stops with the cap diagnostic,
+    no sleep after it, and `None`.
+    """
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    honored = RoomSendError(
+        "slow",
+        status_code="M_LIMIT_EXCEEDED",
+        http_status=429,
+        retry_after_ms=2500,
+    )
+    over_cap = RoomSendError(
+        "too long",
+        status_code="M_LIMIT_EXCEEDED",
+        http_status=429,
+        retry_after_ms=40000,
+    )
+    responses = [honored, honored, honored, over_cap]
+
+    async def _cooldown_sequence(**kwargs):
+        return responses.pop(0)
+
+    mock_client.room_send = AsyncMock(side_effect=_cooldown_sequence)
+
+    with (
+        patch("mmrelay.matrix_utils.asyncio.sleep", _record_sleep),
+        patch("mmrelay.matrix_utils.logger") as mock_logger,
+    ):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 4
+    assert sleep_calls == [2.5, 2.5, 2.5]
+    cap_diagnostics = [
+        call
+        for call in mock_logger.error.call_args_list
+        if call.args and "retry cap; not retrying" in str(call.args[0])
+    ]
+    assert len(cap_diagnostics) == 1
+    assert "!room:matrix.org" in str(cap_diagnostics[0].args)
+
+
+async def test_finite_retry_after_seconds_handles_beyond_float_int():
+    """The helper is total for every retry_after_ms the SDK can produce.
+
+    The error schema types ``retry_after_ms`` as an unbounded integer and
+    ``ErrorResponse.from_dict`` passes it through unvalidated, so an
+    integer literal beyond float range arrives as a Python ``int``. The
+    helper must classify it as an over-cap delay without raising, and must
+    decline negative, bool, and absent values. The real-SDK parse is
+    proven by
+    tests/test_matrix_sdk_contracts.py::test_real_sdk_parse_of_beyond_float_retry_after_reaches_callback.
+    """
+    from mmrelay.matrix.relay import _finite_retry_after_seconds
+
+    huge = int("9" * 400)
+    beyond_float = RoomSendError(
+        "huge", status_code="M_LIMIT_EXCEEDED", http_status=429, retry_after_ms=huge
+    )
+    delay = _finite_retry_after_seconds(beyond_float)
+    assert delay is not None
+    assert delay > 30.0
+    assert _finite_retry_after_seconds(RoomSendError("plain")) is None
+    assert (
+        _finite_retry_after_seconds(
+            RoomSendError("neg", status_code="M_LIMIT_EXCEEDED", retry_after_ms=-1)
+        )
+        is None
+    )
+    assert (
+        _finite_retry_after_seconds(
+            RoomSendError("flag", status_code="M_LIMIT_EXCEEDED", retry_after_ms=True)
+        )
+        is None
+    )
+    assert (
+        _finite_retry_after_seconds(
+            RoomSendError(
+                "nan", status_code="M_LIMIT_EXCEEDED", retry_after_ms=float("nan")
+            )
+        )
+        is None
+    )
+    assert (
+        _finite_retry_after_seconds(
+            RoomSendError(
+                "inf", status_code="M_LIMIT_EXCEEDED", retry_after_ms=float("inf")
+            )
+        )
+        is None
+    )
+    assert (
+        _finite_retry_after_seconds(
+            RoomSendError("zero", status_code="M_LIMIT_EXCEEDED", retry_after_ms=0)
+        )
+        == 0.0
+    )
+
+
+async def test_room_send_failure_kind_maps_status_and_errcode_evidence():
+    """Hard status evidence classifies first; errcode only without a status."""
+    from mmrelay.matrix.relay import _room_send_failure_kind
+
+    assert (
+        _room_send_failure_kind(
+            RoomSendError("slow", status_code="M_LIMIT_EXCEEDED", http_status=429)
+        )
+        == "transient"
+    )
+    assert (
+        _room_send_failure_kind(
+            RoomSendError("down", status_code="M_UNKNOWN", http_status=503)
+        )
+        == "transient"
+    )
+    assert (
+        _room_send_failure_kind(
+            RoomSendError("denied", status_code="M_FORBIDDEN", http_status=403)
+        )
+        == "definitive"
+    )
+    assert (
+        _room_send_failure_kind(RoomSendError("denied", status_code="M_FORBIDDEN"))
+        == "definitive"
+    )
+    assert _room_send_failure_kind(RoomSendError("mystery")) == "unknown"
+
+    conflicting = RoomSendError(
+        "conflict", status_code="M_LIMIT_EXCEEDED", http_status=429
+    )
+    conflicting.transport_response = SimpleNamespace(status=503)
+    assert _room_send_failure_kind(conflicting) != "transient"
+
+
+async def test_protocol_error_stops_without_retry_or_sleep():
+    """A pre-handoff protocol error can never succeed on retry."""
+
+    class _FakeLocalProtocolError(Exception):
+        pass
+
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(
+        side_effect=_FakeLocalProtocolError("bug in request")
+    )
+
+    with (
+        patch("mmrelay.matrix_utils.NioLocalProtocolError", _FakeLocalProtocolError),
+        patch(
+            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
+        ) as mock_sleep,
+        patch("mmrelay.matrix_utils.logger") as mock_logger,
+    ):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 1
+    mock_sleep.assert_not_awaited()
+    diagnostics = " | ".join(
+        str(call.args) for call in mock_logger.error.call_args_list
+    )
+    assert "!room:matrix.org" in diagnostics
+    assert "_FakeLocalProtocolError" in diagnostics
+    assert "bug in request" not in diagnostics
+
+
+async def test_state_change_between_attempts_stops_before_next_send():
+    """A B1 state flip between attempts stops the loop before the next send.
+
+    The first attempt times out and the room flips to encrypted while E2EE
+    is unavailable, so the recheck before the second attempt refuses: the
+    loop stops with exactly one ``room_send`` await and no sleep beyond the
+    single backoff that separated the attempts.
+    """
+    mock_client = MagicMock()
+    mock_room = MagicMock(encrypted=False)
+    mock_client.rooms = {"!room:matrix.org": mock_room}
+    mock_client.e2ee_enabled = False
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+
+    async def _timeout_then_flip(**kwargs):
+        mock_room.encrypted = True
+        raise asyncio.TimeoutError()
+
+    mock_client.room_send = AsyncMock(side_effect=_timeout_then_flip)
+
+    with patch(
+        "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
+    ) as mock_sleep:
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 1
+    assert mock_sleep.await_count == 1

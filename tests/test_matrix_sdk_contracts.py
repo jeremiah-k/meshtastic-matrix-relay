@@ -609,3 +609,100 @@ def test_previous_provider_store_reopens_without_identity_reset(tmp_path: Path) 
     before = json.loads(run_sdk(_STORE_WRITER, tmp_path, previous))
     after = json.loads(run_sdk(_STORE_READER, tmp_path))
     assert after == before
+
+
+_ROOM_SEND_CONNECTION_ERROR = """
+    import asyncio
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+    from nio import AsyncClient
+    from nio.exceptions import LocalTransportError, RemoteTransportError
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_config import build_matrix_client_config
+
+    async def main():
+        client = AsyncClient(
+            "https://matrix.example.com",
+            config=build_matrix_client_config(
+                e2ee_enabled=False, max_limit_exceeded=0, max_timeouts=0
+            ),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        def transport(status, body):
+            return SimpleNamespace(
+                status=status,
+                content_type="application/json",
+                content_disposition=None,
+                json=AsyncMock(return_value=dict(body)),
+            )
+
+        calls = []
+        fail_next = {"v": True}
+
+        async def request(*args, **kwargs):
+            calls.append(args[1])
+            if fail_next["v"]:
+                fail_next["v"] = False
+                raise aiohttp.ClientConnectionError("connection dropped mid send")
+            return transport(200, {"event_id": "$sdk-connection-retry"})
+
+        client.client_session = SimpleNamespace(
+            request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False
+        )
+        try:
+            room_id = "!sdk:example.com"
+            raised = None
+            try:
+                await client.room_send(
+                    room_id,
+                    "m.room.message",
+                    {"msgtype": "m.text", "body": "probe"},
+                    tx_id="tx-probe",
+                )
+            except BaseException as exc:
+                raised = exc
+            assert isinstance(raised, aiohttp.ClientConnectionError), repr(raised)
+            assert not isinstance(raised, (LocalTransportError, RemoteTransportError))
+            # The relay's bounded retry catches that raw class and redelivers
+            # the identical send under the same transaction id.
+            redelivered = await client.room_send(
+                room_id,
+                "m.room.message",
+                {"msgtype": "m.text", "body": "probe"},
+                tx_id="tx-probe",
+            )
+            evidence = {
+                "raised": type(raised).__name__,
+                "not_nio_transport": not isinstance(
+                    raised, (LocalTransportError, RemoteTransportError)
+                ),
+                "accepted_event_id": redelivered.event_id,
+                "http_calls": len(calls),
+            }
+        finally:
+            await client.close()
+        print(json.dumps(evidence))
+    asyncio.run(main())
+"""
+
+
+def test_real_sdk_room_send_connection_error_raises_raw_class(tmp_path: Path) -> None:
+    """A dropped connection during room_send surfaces as the raw aiohttp class.
+
+    Under MMRelay's production limits (``max_timeouts=0``) the SDK's own
+    retry budget is empty, so a connection dropped mid-send propagates as
+    the raw ``aiohttp.ClientConnectionError`` — never a nio transport
+    class — and an immediate redelivery under the same transaction id is
+    accepted. This pins the raised type against the real SDK instead of
+    the suite's doubles.
+    """
+    evidence = json.loads(run_sdk(_ROOM_SEND_CONNECTION_ERROR, tmp_path))
+    assert evidence["raised"] == "ClientConnectionError"
+    assert evidence["not_nio_transport"] is True
+    assert evidence["accepted_event_id"] == "$sdk-connection-retry"
+    assert evidence["http_calls"] == 2
