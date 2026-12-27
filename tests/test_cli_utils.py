@@ -7,7 +7,11 @@ that provide consistent command references across the application.
 
 import asyncio
 import ssl
+import sys
+from contextlib import ExitStack
+from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -33,7 +37,12 @@ from mmrelay.cli_utils import (
     validate_command,
 )
 from mmrelay.constants.app import CREDENTIALS_FILENAME
-from mmrelay.constants.config import CONFIG_KEY_DEVICE_ID
+from mmrelay.constants.config import (
+    CONFIG_KEY_ACCESS_TOKEN,
+    CONFIG_KEY_DEVICE_ID,
+    CONFIG_KEY_HOMESERVER,
+    CONFIG_KEY_USER_ID,
+)
 
 
 @pytest.fixture
@@ -54,6 +63,146 @@ def mock_credentials(base_credentials):
         return {**base_credentials, **overrides}
 
     return _mock_credentials
+
+
+_REAL_NIO_LOGOUT_SHAPES: dict[str, type] | None = None
+
+
+def _real_nio_logout_shapes() -> dict[str, type]:
+    """Load the real mindroom-nio logout response classes for typed fixtures.
+
+    The suite replaces ``sys.modules["nio"]`` with a mock before application
+    imports, so ``mmrelay.cli_utils`` binds fallback classes in-process. The
+    logout evidence tests need the real typed objects; real wire parsing is
+    proven separately in ``tests/test_mindroom_nio_runtime_contract.py``.
+    """
+    global _REAL_NIO_LOGOUT_SHAPES
+    if _REAL_NIO_LOGOUT_SHAPES is None:
+        saved = {
+            name: module
+            for name, module in sys.modules.items()
+            if name == "nio" or name.startswith("nio.")
+        }
+        for name in saved:
+            del sys.modules[name]
+        try:
+            import nio.responses as real_responses
+        finally:
+            for name in [
+                name for name in sys.modules if name == "nio" or name.startswith("nio.")
+            ]:
+                del sys.modules[name]
+            sys.modules.update(saved)
+        _REAL_NIO_LOGOUT_SHAPES = {
+            "LogoutResponse": real_responses.LogoutResponse,
+            "LogoutError": real_responses.LogoutError,
+        }
+    return _REAL_NIO_LOGOUT_SHAPES
+
+
+def _typed_logout_response(transport_status: int) -> Any:
+    """Build a real ``nio.LogoutResponse`` carrying a transport status."""
+    response = _real_nio_logout_shapes()["LogoutResponse"]()
+    response.transport_response = SimpleNamespace(status=transport_status)
+    return response
+
+
+def _typed_logout_error(
+    *,
+    errcode: str | None = "M_UNKNOWN_TOKEN",
+    http_status: int | None = 401,
+    transport_status: int | None = None,
+    soft_logout: bool = False,
+) -> Any:
+    """Build a real ``nio.LogoutError`` with the SDK's parsed field layout.
+
+    The transport status mirrors the explicit HTTP status unless a
+    contradictory value is supplied.
+    """
+    error = _real_nio_logout_shapes()["LogoutError"](
+        "unknown error",
+        status_code=errcode,
+        http_status=http_status,
+        soft_logout=soft_logout,
+    )
+    error.transport_response = SimpleNamespace(
+        status=http_status if transport_status is None else transport_status
+    )
+    return error
+
+
+def _patch_real_logout_types() -> ExitStack:
+    """Point ``mmrelay.cli_utils``' logout response types at the real classes.
+
+    ``create=True`` lets the patch install ``LogoutResponse`` in test runs that
+    predate the typed binding in ``mmrelay.cli_utils``.
+    """
+    shapes = _real_nio_logout_shapes()
+    stack = ExitStack()
+    stack.enter_context(
+        patch("mmrelay.cli_utils.LogoutError", shapes["LogoutError"], create=True)
+    )
+    stack.enter_context(
+        patch("mmrelay.cli_utils.LogoutResponse", shapes["LogoutResponse"], create=True)
+    )
+    return stack
+
+
+async def _run_server_logout_against_typed_response(
+    logout_response: Any, home: Path
+) -> tuple[bool, int, Path, Path]:
+    """Run ``logout_matrix_bot`` against a typed server response in ``home``.
+
+    Builds a temporary credentials file plus a cross-signing sidecar, executes
+    the real local cleanup against them, and returns the result, the number of
+    cleanup calls, and both paths for file assertions.
+    """
+    from mmrelay.cli_utils import _cleanup_local_session_data, logout_matrix_bot
+
+    credentials_path = home / "credentials.json"
+    credentials_path.write_text("test-session", encoding="utf-8")
+    store_dir = home / "store"
+    store_dir.mkdir()
+    cross_signing_path = store_dir / "cross_signing.json"
+    cross_signing_path.write_text("test-signing-keys", encoding="utf-8")
+
+    removals: list[int] = []
+
+    def counting_cleanup() -> bool:
+        removals.append(1)
+        return _cleanup_local_session_data()
+
+    mock_main_client = AsyncMock()
+    mock_main_client.restore_login = MagicMock()
+    mock_main_client.logout.return_value = logout_response
+    mock_main_client.close = AsyncMock()
+
+    credentials = {
+        CONFIG_KEY_HOMESERVER: "https://matrix.example.org",
+        CONFIG_KEY_USER_ID: "@bot:example.org",
+        CONFIG_KEY_ACCESS_TOKEN: "test-access-token",
+        CONFIG_KEY_DEVICE_ID: "test-device",
+    }
+
+    with (
+        _patch_real_logout_types(),
+        patch(
+            "mmrelay.config.async_load_credentials",
+            new=AsyncMock(return_value=credentials),
+        ),
+        patch("mmrelay.cli_utils.AsyncClient", return_value=mock_main_client),
+        patch("mmrelay.cli_utils._create_ssl_context", return_value=MagicMock()),
+        patch(
+            "mmrelay.paths.resolve_all_paths",
+            return_value={
+                "credentials_path": str(credentials_path),
+                "store_dir": str(store_dir),
+            },
+        ),
+        patch("mmrelay.cli_utils._cleanup_local_session_data", counting_cleanup),
+    ):
+        result = await logout_matrix_bot(password=None)
+    return result, len(removals), credentials_path, cross_signing_path
 
 
 class TestCommandRegistry:
@@ -858,10 +1007,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -893,10 +1045,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -933,10 +1088,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -971,10 +1129,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -1091,10 +1252,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close.side_effect = asyncio.TimeoutError()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -1423,10 +1587,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -1448,42 +1615,64 @@ class TestLogoutMatrixBot:
     async def test_logout_matrix_bot_server_logout_returns_logout_error(
         self, mock_credentials
     ):
-        """Test logout when server returns LogoutError (line 860)."""
-        from mmrelay.cli_utils import NioLogoutError, logout_matrix_bot
+        """Remove credentials only on corroborated typed logout error evidence."""
+        from mmrelay.cli_utils import logout_matrix_bot
 
         mock_creds = mock_credentials(user_id="@test:matrix.org")
 
-        mock_logout_error = MagicMock(spec=NioLogoutError)
-        mock_logout_error.status_code = 401
-        mock_logout_error.errcode = "M_UNKNOWN_TOKEN"
-        mock_logout_error.message = "Token not recognized"
-
-        mock_temp_client = AsyncMock()
-        mock_temp_client.login.return_value = MagicMock(access_token="temp_token")
-        mock_temp_client.logout = AsyncMock()
-        mock_temp_client.close = AsyncMock()
-
-        mock_main_client = AsyncMock()
-        mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = mock_logout_error
-        mock_main_client.close = AsyncMock()
-
-        with (
-            patch(
-                "mmrelay.config.async_load_credentials",
-                new=AsyncMock(return_value=mock_creds),
+        cases = {
+            "corroborated_401_unknown_token": (
+                _typed_logout_error(http_status=401),
+                True,
             ),
-            patch("mmrelay.cli_utils.AsyncClient") as mock_async_client,
-            patch("mmrelay.cli_utils._create_ssl_context", return_value=MagicMock()),
-            patch("mmrelay.cli_utils._cleanup_local_session_data", return_value=True),
-            patch("mmrelay.cli_utils._get_logger") as mock_get_logger,
-        ):
-            mock_logger = MagicMock()
-            mock_get_logger.return_value = mock_logger
-            mock_async_client.side_effect = [mock_temp_client, mock_main_client]
+            "forbidden_403": (
+                _typed_logout_error(errcode="M_FORBIDDEN", http_status=403),
+                False,
+            ),
+            "rate_limited_429": (
+                _typed_logout_error(errcode="M_LIMIT_EXCEEDED", http_status=429),
+                False,
+            ),
+            "missing_status": (
+                _typed_logout_error(http_status=None),
+                False,
+            ),
+            "bare_transport_object": (
+                SimpleNamespace(transport_response=SimpleNamespace(status=200)),
+                False,
+            ),
+        }
+        for name, (logout_result, expected_result) in cases.items():
+            mock_temp_client = AsyncMock()
+            mock_temp_client.login.return_value = MagicMock(access_token="temp_token")
+            mock_temp_client.logout = AsyncMock()
+            mock_temp_client.close = AsyncMock()
 
-            result = await logout_matrix_bot(password="test_password")
-            assert result is True
+            mock_main_client = AsyncMock()
+            mock_main_client.restore_login = MagicMock()
+            mock_main_client.logout.return_value = logout_result
+            mock_main_client.close = AsyncMock()
+
+            with (
+                _patch_real_logout_types(),
+                patch(
+                    "mmrelay.config.async_load_credentials",
+                    new=AsyncMock(return_value=mock_creds),
+                ),
+                patch("mmrelay.cli_utils.AsyncClient") as mock_async_client,
+                patch(
+                    "mmrelay.cli_utils._create_ssl_context", return_value=MagicMock()
+                ),
+                patch(
+                    "mmrelay.cli_utils._cleanup_local_session_data", return_value=True
+                ) as mock_cleanup,
+            ):
+                mock_async_client.side_effect = [mock_temp_client, mock_main_client]
+
+                result = await logout_matrix_bot(password="test_password")
+
+            assert result is expected_result, name
+            assert mock_cleanup.call_count == (1 if expected_result else 0), name
 
     @pytest.mark.asyncio
     async def test_logout_matrix_bot_server_logout_exception(self, mock_credentials):
@@ -1533,10 +1722,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close.side_effect = OSError("close fail")
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -1568,10 +1760,13 @@ class TestLogoutMatrixBot:
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         with (
+            _patch_real_logout_types(),
             patch(
                 "mmrelay.config.async_load_credentials",
                 new=AsyncMock(return_value=mock_creds),
@@ -1673,3 +1868,63 @@ class TestLogoutMatrixBot:
 
             assert result is False
             mock_logger.error.assert_called_with("Matrix AsyncClient not available")
+
+
+@pytest.mark.asyncio
+async def test_logout_keeps_credentials_on_5xx_unknown_token_or_contradiction(tmp_path):
+    """A 5xx carrying M_UNKNOWN_TOKEN or conflicting statuses retains credentials."""
+    scenarios = {
+        "proxy_503_unknown_token": _typed_logout_error(http_status=503),
+        "proxy_503_soft_logout": _typed_logout_error(http_status=503, soft_logout=True),
+        "conflicting_status_evidence": _typed_logout_error(
+            http_status=401, transport_status=403
+        ),
+    }
+    for name, response in scenarios.items():
+        home = tmp_path / name
+        home.mkdir()
+        result, removals, credentials_path, cross_signing_path = (
+            await _run_server_logout_against_typed_response(response, home)
+        )
+        assert result is False, name
+        assert removals == 0, name
+        assert credentials_path.read_text(encoding="utf-8") == "test-session", name
+        assert (
+            cross_signing_path.read_text(encoding="utf-8") == "test-signing-keys"
+        ), name
+
+
+@pytest.mark.asyncio
+async def test_logout_keeps_credentials_on_401_soft_logout(tmp_path):
+    """A soft-logout 401 retains credentials and keys pending explicit policy."""
+    response = _typed_logout_error(http_status=401, soft_logout=True)
+    home = tmp_path / "soft_logout_401"
+    home.mkdir()
+    result, removals, credentials_path, cross_signing_path = (
+        await _run_server_logout_against_typed_response(response, home)
+    )
+    assert result is False
+    assert removals == 0
+    assert credentials_path.read_text(encoding="utf-8") == "test-session"
+    assert cross_signing_path.read_text(encoding="utf-8") == "test-signing-keys"
+
+
+@pytest.mark.asyncio
+async def test_logout_removes_only_on_typed_2xx_or_401_unknown_token(tmp_path):
+    """Only typed 2xx or corroborated 401 evidence removes credentials once."""
+    confirmed = {
+        "typed_2xx_response": _typed_logout_response(transport_status=200),
+        "typed_401_unknown_token": _typed_logout_error(http_status=401),
+    }
+    for name, response in confirmed.items():
+        home = tmp_path / name
+        home.mkdir()
+        result, removals, credentials_path, cross_signing_path = (
+            await _run_server_logout_against_typed_response(response, home)
+        )
+        assert result is True, name
+        assert removals == 1, name
+        assert not credentials_path.exists(), name
+        assert (
+            cross_signing_path.read_text(encoding="utf-8") == "test-signing-keys"
+        ), name

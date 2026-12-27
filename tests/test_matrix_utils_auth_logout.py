@@ -2,6 +2,7 @@
 
 import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NoReturn
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -9,6 +10,11 @@ import pytest
 
 from mmrelay.cli_utils import logout_matrix_bot
 from mmrelay.constants.config import CONFIG_KEY_DEVICE_ID
+from tests.test_cli_utils import (
+    _patch_real_logout_types,
+    _real_nio_logout_shapes,
+    _typed_logout_response,
+)
 
 
 @pytest.mark.asyncio
@@ -53,6 +59,7 @@ async def test_logout_matrix_bot_password_verification_success():
     }
 
     with (
+        _patch_real_logout_types(),
         patch(
             "mmrelay.config.async_load_credentials",
             new=AsyncMock(return_value=mock_credentials),
@@ -70,7 +77,9 @@ async def test_logout_matrix_bot_password_verification_success():
 
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
-        mock_main_client.logout.return_value = MagicMock(transport_response=True)
+        mock_main_client.logout.return_value = _typed_logout_response(
+            transport_status=200
+        )
         mock_main_client.close = AsyncMock()
 
         mock_async_client.side_effect = [mock_temp_client, mock_main_client]
@@ -163,6 +172,7 @@ async def test_logout_matrix_bot_missing_user_id_fetch_success():
     }
 
     with (
+        _patch_real_logout_types(),
         patch(
             "mmrelay.config.async_load_credentials",
             new=AsyncMock(return_value=mock_credentials.copy()),
@@ -190,7 +200,7 @@ async def test_logout_matrix_bot_missing_user_id_fetch_success():
         mock_main_client = AsyncMock()
         mock_main_client.restore_login = MagicMock()
         mock_main_client.logout = AsyncMock(
-            return_value=MagicMock(transport_response="success")
+            return_value=_typed_logout_response(transport_status=200)
         )
         mock_main_client.close = AsyncMock()
 
@@ -268,9 +278,10 @@ async def test_logout_matrix_bot_timeout():
 async def test_password_logout_removes_an_invalid_session_without_password(
     tmp_path: Path, code_field: str
 ) -> None:
+    """A corroborated 401 M_UNKNOWN_TOKEN removes the saved session."""
     import json
 
-    from mmrelay.cli_utils import LogoutError
+    logout_error_class = _real_nio_logout_shapes()["LogoutError"]
 
     credentials = tmp_path / "credentials.json"
     credentials.write_text(
@@ -283,15 +294,25 @@ async def test_password_logout_removes_an_invalid_session_without_password(
             }
         )
     )
-    response = MagicMock(spec=LogoutError)
-    response.errcode = None
-    response.status_code = None
-    setattr(response, code_field, "M_UNKNOWN_TOKEN")
+    response = logout_error_class(
+        "Invalid token",
+        status_code="M_UNKNOWN_TOKEN" if code_field == "status_code" else None,
+        http_status=401,
+        soft_logout=False,
+    )
+    if code_field == "errcode":
+        # Legacy shims report the Matrix error name only in ``errcode``; the
+        # evidence helper reads both attributes.
+        response.errcode = "M_UNKNOWN_TOKEN"
+    response.transport_response = SimpleNamespace(status=401)
     client = MagicMock()
     client.logout = AsyncMock(return_value=response)
     client.close = AsyncMock()
     client.login = AsyncMock(side_effect=AssertionError("Password verification"))
-    with patch("mmrelay.cli_utils.AsyncClient", return_value=client):
+    with (
+        _patch_real_logout_types(),
+        patch("mmrelay.cli_utils.AsyncClient", return_value=client),
+    ):
         assert await logout_matrix_bot(credentials_path=str(credentials)) is True
     assert not credentials.exists()
     client.login.assert_not_awaited()

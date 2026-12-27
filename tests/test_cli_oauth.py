@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -16,6 +17,20 @@ from mmrelay.matrix.oauth_cli import handle_logout as handle_oauth_logout
 from mmrelay.matrix.oauth_cli import login, logout
 from mmrelay.matrix.oauth_store import OAuthStore
 from tests.oauth_helpers import FakeServer, session
+
+
+def _typed_logout_response_with_transport(status: int) -> object:
+    """Build the typed logout response carrying an integer transport status.
+
+    The suite replaces ``sys.modules["nio"]`` with a mock, so the binding is
+    the in-process response class; real wire parsing is proven in
+    ``tests/test_mindroom_nio_runtime_contract.py``.
+    """
+    from mmrelay.cli_utils import LogoutResponse
+
+    response = LogoutResponse()
+    response.transport_response = SimpleNamespace(status=status)
+    return response
 
 
 @pytest.mark.integration
@@ -400,7 +415,7 @@ def test_password_logout_retains_keys_and_uses_selected_session(
     device.write_text("test-private-device-keys")
     client = Mock()
     client.close = AsyncMock()
-    client.logout = AsyncMock(return_value=Mock(transport_response=True))
+    client.logout = AsyncMock(return_value=_typed_logout_response_with_transport(200))
     client.login = AsyncMock(side_effect=AssertionError("Password verification"))
     if failure == "timeout":
         client.logout.side_effect = asyncio.TimeoutError()
@@ -462,7 +477,9 @@ def test_auth_method_switch_preserves_the_local_signing_sidecar(tmp_path: Path) 
             )
         )
         client = Mock()
-        client.logout = AsyncMock(return_value=Mock(transport_response=True))
+        client.logout = AsyncMock(
+            return_value=_typed_logout_response_with_transport(200)
+        )
         client.close = AsyncMock()
         with patch("mmrelay.cli_utils.AsyncClient", return_value=client):
             assert handle_auth_logout(args) == 0

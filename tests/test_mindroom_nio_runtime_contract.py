@@ -283,3 +283,82 @@ def test_real_login_error_keeps_http_status_separate() -> None:
         timeout=30,
     )  # nosec B603
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_real_logout_responses_carry_http_status_evidence() -> None:
+    """A real SDK parse must separate logout HTTP status from the errcode."""
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, LogoutError, LogoutResponse
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                success_transport = SimpleNamespace(
+                    status=200, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{}},),
+                )
+                logout_ok = await client.create_matrix_response(
+                    LogoutResponse, success_transport,
+                )
+                assert isinstance(logout_ok, LogoutResponse), logout_ok
+                assert logout_ok.transport_response.status == 200
+
+                unknown_token_transport = SimpleNamespace(
+                    status=401, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_UNKNOWN_TOKEN", "error": "Unknown token",
+                    }},),
+                )
+                logout_401 = await client.create_matrix_response(
+                    LogoutError, unknown_token_transport,
+                )
+                assert isinstance(logout_401, LogoutError), logout_401
+                assert logout_401.status_code == "M_UNKNOWN_TOKEN"
+                assert type(logout_401.http_status) is int
+                assert logout_401.http_status == 401
+                assert logout_401.soft_logout is False
+                assert logout_401.transport_response is unknown_token_transport
+
+                proxy_transport = SimpleNamespace(
+                    status=503, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_UNKNOWN_TOKEN", "error": "Unknown token",
+                    }},),
+                )
+                logout_503 = await client.create_matrix_response(
+                    LogoutError, proxy_transport,
+                )
+                assert isinstance(logout_503, LogoutError), logout_503
+                assert logout_503.status_code == "M_UNKNOWN_TOKEN"
+                assert logout_503.http_status == 503
+
+                from mmrelay.matrix.response import http_status, matrix_errcode
+                assert http_status(logout_ok) == 200
+                assert http_status(logout_401) == 401
+                assert matrix_errcode(logout_401) == "M_UNKNOWN_TOKEN"
+                assert http_status(logout_503) == 503
+                assert matrix_errcode(logout_503) == "M_UNKNOWN_TOKEN"
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout
