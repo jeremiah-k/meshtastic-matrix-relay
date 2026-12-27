@@ -140,7 +140,7 @@ async def _perform_initial_sync(
                 sync_response = await asyncio.wait_for(
                     client.sync(
                         timeout=facade.MATRIX_EARLY_SYNC_TIMEOUT,
-                        full_state=False,
+                        full_state=True,
                         sync_filter=invite_safe_filter,
                     ),
                     timeout=facade.MATRIX_SYNC_OPERATION_TIMEOUT,
@@ -217,7 +217,7 @@ async def _perform_initial_sync(
                             return await asyncio.wait_for(
                                 client.sync(
                                     timeout=facade.MATRIX_EARLY_SYNC_TIMEOUT,
-                                    full_state=False,
+                                    full_state=True,
                                     sync_filter=invite_safe_filter,
                                 ),
                                 timeout=facade.MATRIX_SYNC_OPERATION_TIMEOUT,

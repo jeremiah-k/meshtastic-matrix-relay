@@ -128,6 +128,65 @@ def test_real_provider_delivers_classic_sync_callbacks_in_order(tmp_path: Path) 
     )
 
 
+def test_real_initial_sync_invite_safe_retry_preserves_joined_room_encryption(
+    tmp_path: Path,
+) -> None:
+    """A non-compliant first sync payload routes the invite-safe retry with full_state=true, the same since cursor, and full joined-room state."""
+    run_sdk(
+        """
+        import asyncio
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+        from urllib.parse import parse_qs, urlparse
+
+        from nio import AsyncClient, SyncResponse
+
+        import mmrelay.matrix_utils  # facade must load before sync_bootstrap
+        from mmrelay.matrix.client_config import build_matrix_client_config
+        from mmrelay.matrix.sync_bootstrap import _perform_initial_sync
+
+        async def main():
+            client = AsyncClient("https://matrix.example.com", config=build_matrix_client_config(e2ee_enabled=False))
+            client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+            client.loaded_sync_token = "sdk-saved-cursor"
+            # The room key deliberately does not match nio's room-id pattern, so
+            # the top-level sync schema passes and the malformed invite_state
+            # raises from inside SyncResponse.from_dict, exactly like a
+            # non-compliant homeserver or proxy response.
+            broken_invite = {"next_batch": "sdk-cursor-1", "rooms": {"invite": {"malformed-invite-key": {"invite_state": {"events": "not-a-list"}}}}}
+            joined_encrypted = {"next_batch": "sdk-cursor-2", "rooms": {"join": {"!room:example.org": {"state": {"events": [{"type": "m.room.encryption", "sender": "@peer:example.org", "state_key": "", "origin_server_ts": 1, "event_id": "$enc-1", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}]}, "timeline": {"events": [], "limited": False, "prev_batch": "sdk-prev"}, "ephemeral": {"events": []}, "account_data": {"events": []}}}}, "to_device": {"events": []}}
+            payloads = [broken_invite, joined_encrypted]
+            request_paths = []
+
+            async def request(*args, **kwargs):
+                request_paths.append(args[1])
+                return SimpleNamespace(status=200, content_type="application/json", content_disposition=None, json=AsyncMock(return_value=payloads.pop(0)))
+
+            http = AsyncMock(side_effect=request)
+            client.client_session = SimpleNamespace(request=http, close=AsyncMock(), closed=False)
+            try:
+                result = await _perform_initial_sync(client, "https://matrix.example.com")
+                assert isinstance(result, SyncResponse)
+                assert http.await_count == 2
+                first, retry = (parse_qs(urlparse(path).query) for path in request_paths)
+                assert first["since"] == ["sdk-saved-cursor"]
+                assert first["full_state"] == ["true"]
+                assert "filter" not in first
+                assert retry["since"] == ["sdk-saved-cursor"]
+                assert retry["full_state"] == ["true"]
+                assert json.loads(retry["filter"][0]) == {"room": {"invite": {"limit": 0}}}
+                room = client.rooms["!room:example.org"]
+                assert room.encrypted is True
+                assert client.loaded_sync_token == "sdk-saved-cursor"
+            finally:
+                await client.close()
+        asyncio.run(main())
+    """,
+        tmp_path,
+    )
+
+
 _STORE_WRITER = """
     import asyncio
     import base64
