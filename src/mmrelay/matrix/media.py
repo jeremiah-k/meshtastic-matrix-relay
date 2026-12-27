@@ -79,6 +79,11 @@ async def upload_image(
         UploadResponse on success (contains `content_uri`, `image_mimetype`, plus `encryption_info`
         when `encrypt` is True and encryption metadata was produced).
         On failure, a SimpleNamespace-like object with `message` and optional `status_code` attributes describing the error.
+
+        `image_mimetype` and `encryption_info` are attached only when the
+        upload result is a confirmed upload (typed 2xx response with a
+        well-formed `content_uri` per the shared outbound predicate), so an
+        unconfirmed result carries no metadata a caller could forward.
     """
     image_format = os.path.splitext(filename)[1][1:].upper() or "PNG"
     if image_format == "JPG":
@@ -112,7 +117,7 @@ async def upload_image(
         facade.logger.exception("Image upload failed due to a network error")
         return SimpleNamespace(message=str(e), status_code=None)
     else:
-        if isinstance(getattr(response, "content_uri", None), str):
+        if outbound.accepted_upload_uri(response) is not None:
             cast(Any, response).image_mimetype = content_type
             if encrypt:
                 cast(Any, response).encryption_info = encryption_info
@@ -206,7 +211,13 @@ async def send_room_image(
     """
     Send an uploaded image to a Matrix room.
 
-    If `upload_response` exposes a `content_uri`, sends an `m.image` message referencing that URI and using `filename` as the body. If `content_uri` is missing, logs an error and raises ImageUploadError.
+    If `upload_response` proves a confirmed upload (a typed 2xx response
+    whose `content_uri` is a well-formed MXC locator per the shared
+    outbound predicate), sends an `m.image` message referencing that URI
+    and using `filename` as the body. Otherwise — a typed `UploadError`, a
+    success-shaped body over a non-2xx status, a malformed or empty
+    `content_uri`, or a bare stand-in — logs an error and raises
+    ImageUploadError before any `room_send`.
 
     Confirm the active room state immediately before sending. Encrypted rooms
     require complete attachment metadata; plaintext rooms require a plaintext
@@ -241,8 +252,8 @@ async def send_room_image(
         raise ImageUploadError(
             SimpleNamespace(message="Incomplete image decryption metadata")
         )
-    content_uri = getattr(upload_response, "content_uri", None)
-    if isinstance(content_uri, str) and content_uri:
+    content_uri = outbound.accepted_upload_uri(upload_response)
+    if content_uri is not None:
         room_encrypted = await _confirmed_room_encryption(client, room_id)
         if room_encrypted != (encryption_info is not None):
             raise ImageUploadError(
@@ -299,6 +310,11 @@ async def send_room_image(
             )
     else:
         facade.logger.error(
+            "Upload result for room %s is not a confirmed upload (%s)",
+            room_id,
+            type(upload_response).__name__,
+        )
+        facade.logger.error(
             f"Upload failed: {getattr(upload_response, 'message', 'Unknown error')}"
         )
         raise ImageUploadError(upload_response)
@@ -318,7 +334,8 @@ async def send_image(
     false flag alone does not authorize plaintext: the server must confirm that
     the encryption event is absent. Encrypted rooms require working E2EE and
     complete attachment metadata. Refuse unknown state, superseded clients,
-    and state changes during upload.
+    state changes during upload, and uploads that are not confirmed (typed
+    2xx response with a well-formed MXC URI) before any send.
 
     Parameters:
         reply_to_event_id (str | None): Optional event ID to reply to.

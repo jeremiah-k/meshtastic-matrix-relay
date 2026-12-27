@@ -362,3 +362,114 @@ def test_real_logout_responses_carry_http_status_evidence() -> None:
         timeout=30,
     )  # nosec B603
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_installed_mindroom_nio_parses_upload_confirmation_shapes() -> None:
+    """The real upload parser carries the exact evidence the URI gate consumes.
+
+    ``AsyncClient.create_matrix_response`` builds the upload answer through
+    ``UploadResponse.from_dict`` and the transport reply: a schema-valid
+    success body parses as an ``UploadResponse`` regardless of the HTTP
+    status, with the status only on ``transport_response`` and no explicit
+    ``http_status`` on success, while an error-shaped body over 503 parses
+    as an ``UploadError`` stamped with the transport status. The same run
+    parses successful 200 and success-shaped 503 send bodies, so
+    ``accepted_upload_uri`` must accept the confirmed upload and refuse the
+    success-shaped 503 one, and ``accepted_event_id`` must do the same for
+    the sends — never fake-only parsing evidence.
+    """
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, RoomSendResponse, UploadError, UploadResponse
+
+        import mmrelay.matrix_utils  # facade must load before matrix.outbound
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                room_id = "!room:example.org"
+
+                def transport(status, body):
+                    return SimpleNamespace(
+                        status=status,
+                        content_type="application/json",
+                        content_disposition=None,
+                        json=AsyncMock(return_value=dict(body)),
+                    )
+
+                upload_ok = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(200, {{"content_uri": "mxc://[2001:db8::1]:8448/AbC_123"}}),
+                )
+                assert isinstance(upload_ok, UploadResponse), upload_ok
+                assert upload_ok.content_uri == "mxc://[2001:db8::1]:8448/AbC_123"
+                assert upload_ok.transport_response.status == 200
+                assert getattr(upload_ok, "http_status", None) is None
+
+                upload_shaped = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(503, {{"content_uri": "mxc://example.org/AbC_123"}}),
+                )
+                assert isinstance(upload_shaped, UploadResponse), upload_shaped
+                assert upload_shaped.transport_response.status == 503
+
+                upload_err = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(
+                        503,
+                        {{"errcode": "M_UNKNOWN", "error": "storage unavailable"}},
+                    ),
+                )
+                assert isinstance(upload_err, UploadError), upload_err
+                assert upload_err.http_status == 503
+                assert upload_err.status_code == "M_UNKNOWN"
+
+                send_ok = await client.create_matrix_response(
+                    RoomSendResponse,
+                    transport(200, {{"event_id": "$confirmed"}}),
+                    (room_id,),
+                )
+                assert isinstance(send_ok, RoomSendResponse), send_ok
+                assert send_ok.event_id == "$confirmed"
+                assert send_ok.room_id == room_id
+
+                send_shaped = await client.create_matrix_response(
+                    RoomSendResponse,
+                    transport(503, {{"event_id": "$confirmed"}}),
+                    (room_id,),
+                )
+                assert isinstance(send_shaped, RoomSendResponse), send_shaped
+                assert send_shaped.transport_response.status == 503
+
+                from mmrelay.matrix.outbound import (
+                    accepted_event_id,
+                    accepted_upload_uri,
+                )
+                assert (
+                    accepted_upload_uri(upload_ok)
+                    == "mxc://[2001:db8::1]:8448/AbC_123"
+                )
+                assert accepted_upload_uri(upload_shaped) is None
+                assert accepted_upload_uri(upload_err) is None
+                assert accepted_event_id(send_ok, room_id) == "$confirmed"
+                assert accepted_event_id(send_shaped, room_id) is None
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout

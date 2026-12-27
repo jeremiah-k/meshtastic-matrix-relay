@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
-from nio import RoomGetStateEventError, RoomSendResponse
+from nio import RoomGetStateEventError, RoomSendResponse, UploadResponse
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -54,6 +54,13 @@ def _confirm_plaintext(client, room_id):
     )
     response.http_status = 404
     client.room_get_state_event = AsyncMock(return_value=response)
+
+
+def upload_with(content_uri, status):
+    """Build an upload response carrying the SDK's transport-reply evidence."""
+    response = UploadResponse(content_uri)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
 
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
@@ -565,8 +572,7 @@ class TestImageUploadAndSend:
         self.mock_client.upload = AsyncMock()
         self.mock_client.room_send = AsyncMock()
         self.mock_image = MagicMock()
-        self.mock_upload_response = MagicMock()
-        self.mock_upload_response.content_uri = "mxc://example.com/test123"
+        self.mock_upload_response = upload_with("mxc://example.com/test123", 200)
         self.mock_upload_response.encryption_info = None
 
     def teardown_method(self):

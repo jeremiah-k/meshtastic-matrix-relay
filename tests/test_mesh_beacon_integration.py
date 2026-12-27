@@ -209,7 +209,9 @@ async def main():
             assert kwargs["content_type"] == "application/octet-stream"
             async for chunk in await kwargs["data_provider"](0, 0):
                 uploaded.extend(chunk)
-            return UploadResponse("mxc://example/qr")
+            parsed = UploadResponse("mxc://example/qr")
+            parsed.transport_response = SimpleNamespace(status=200)
+            return parsed
 
         client._send = transport
         send_response = RoomSendResponse("$qr", "!room:example")

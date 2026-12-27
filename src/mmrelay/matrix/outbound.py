@@ -11,19 +11,29 @@ the same way. Callers raise nothing themselves: the helper refuses by
 raising :class:`OutboundPolicyError`, whose ``reason`` is a stable,
 content-free class safe for diagnostics.
 
-The module also holds the single acceptance predicate for room-send
+The module also holds the single acceptance predicates for outbound
 responses: :func:`accepted_event_id` returns the event id only when a
-typed response proves the homeserver accepted the send, so callers can
-distinguish a delivered message from a merely attempted one.
+typed response proves the homeserver accepted the send, and
+:func:`accepted_upload_uri` returns the MXC URI only when a typed upload
+response proves the homeserver stored the media, so callers can
+distinguish a delivered message from a merely attempted one and a
+stored upload from a merely attempted one.
 """
 
 from __future__ import annotations
 
 import asyncio
+import ipaddress
+import re
 from typing import Any
 
 from aiohttp import ClientError
-from nio import AsyncClient, RoomGetStateEventError, RoomSendResponse
+from nio import (
+    AsyncClient,
+    RoomGetStateEventError,
+    RoomSendResponse,
+    UploadResponse,
+)
 
 import mmrelay.matrix_utils as facade
 from mmrelay.constants.network import MATRIX_ROOM_SEND_TIMEOUT
@@ -32,11 +42,27 @@ from mmrelay.matrix.response import http_status
 __all__ = [
     "OutboundPolicyError",
     "accepted_event_id",
+    "accepted_upload_uri",
     "confirmed_room_encryption",
 ]
 
 _EVENT_ID_MIN_LENGTH = 2
 _EVENT_ID_MAX_LENGTH = 255
+
+# Explicit MXC locator grammar (fullmatch on both ends): ``mxc://`` plus a
+# bracketed IPv6 host (payload validated with ``ipaddress.IPv6Address``
+# below) or DNS/IPv4 server-name labels like the adapter's strict locator,
+# an optional 1-5 digit port bounded to 1..65535 in code, and exactly one
+# opaque media-id segment of ``[A-Za-z0-9_-]``. The character classes leave
+# no room for userinfo, query, fragment, percent escapes, backslashes,
+# control characters, whitespace, or extra path segments.
+_MXC_URI_PATTERN = re.compile(
+    r"mxc://"
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+)\]|(?P<server_name>[A-Za-z0-9.\-]+))"
+    r"(?::(?P<port>[0-9]{1,5}))?"
+    r"/(?P<media_id>[A-Za-z0-9_\-]+)"
+)
+_MXC_SERVER_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?")
 
 _OUTBOUND_COMM_EXCEPTIONS: tuple[type[BaseException], ...] = (
     *facade.NIO_COMM_EXCEPTIONS,
@@ -181,3 +207,63 @@ def accepted_event_id(response: object, room_id: str) -> str | None:
     if type(status) is not int or not 200 <= status <= 299:
         return None
     return event_id
+
+
+def _valid_mxc_uri(uri: object) -> str | None:
+    """Return ``uri`` only when it is a canonical ``mxc://`` locator.
+
+    Full-matches the explicit grammar: a bracketed IPv6 host validated
+    with :class:`ipaddress.IPv6Address`, or DNS/IPv4 server-name labels
+    (nonempty, each starting and ending with an alphanumeric, hyphens
+    allowed inside), an optional 1..5 digit port bounded to 1..65535, and
+    exactly one opaque media-id segment. Userinfo, query, fragment,
+    ``..`` traversal, ambiguous or extra path segments, percent escapes,
+    backslashes, control characters, and surrounding or embedded
+    whitespace cannot full-match the pattern, so they are rejected.
+    """
+    if not isinstance(uri, str):
+        return None
+    match = _MXC_URI_PATTERN.fullmatch(uri)
+    if match is None:
+        return None
+    ipv6 = match.group("ipv6")
+    if ipv6 is not None:
+        try:
+            ipaddress.IPv6Address(ipv6)
+        except ValueError:
+            return None
+    else:
+        server_name = match.group("server_name")
+        if not all(
+            _MXC_SERVER_LABEL_PATTERN.fullmatch(label)
+            for label in server_name.split(".")
+        ):
+            return None
+    port = match.group("port")
+    if port is not None and not 1 <= int(port) <= 65535:
+        return None
+    return uri
+
+
+def accepted_upload_uri(response: object) -> str | None:
+    """Return the MXC URI an upload response proves was stored, or ``None``.
+
+    Acceptance requires a typed ``UploadResponse`` whose hard HTTP status —
+    read through :func:`mmrelay.matrix.response.http_status`, so an explicit
+    ``http_status`` contradicting the transport status is conflicting
+    evidence — is a plain integer in 2xx, and whose ``content_uri``
+    full-matches the explicit MXC grammar. The SDK's parsed success
+    response carries its status only on ``transport_response``; the parser
+    returns an ``UploadResponse`` for any schema-valid body regardless of
+    the transport status, so a success-shaped body over a non-2xx reply is
+    refused here by that status check. An ``UploadError``, a bare stand-in,
+    a missing transport status, or a malformed or empty ``content_uri``
+    returns ``None``: the upload is unconfirmed, and callers must not
+    attach metadata to it or forward the image.
+    """
+    if not isinstance(response, UploadResponse):
+        return None
+    status = http_status(response)
+    if type(status) is not int or not 200 <= status <= 299:
+        return None
+    return _valid_mxc_uri(getattr(response, "content_uri", None))

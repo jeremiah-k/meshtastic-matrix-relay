@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientConnectionError
-from nio import RoomGetStateEventError, RoomSendResponse
+from nio import RoomGetStateEventError, RoomSendResponse, UploadResponse
 
 import mmrelay.matrix_utils
 from mmrelay.matrix import outbound
@@ -15,6 +15,14 @@ from mmrelay.matrix.outbound import OutboundPolicyError, confirmed_room_encrypti
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 ROOM_ID = "!room:matrix.org"
+
+
+def upload_with(content_uri, status):
+    """Build an upload response carrying the SDK's transport-reply evidence."""
+    response = UploadResponse(content_uri)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
 
 _WORKING_OLM = object()
 
@@ -318,3 +326,96 @@ def test_accepted_event_id_rejects_contradictory_status():
     flipped.http_status = 200
     flipped.transport_response = SimpleNamespace(status=503)
     assert accepted_event_id(flipped, ROOM_ID) is None
+
+
+def test_upload_requires_typed_2xx_and_valid_mxc():
+    """Only a typed 2xx upload response with a well-formed MXC URI is proof.
+
+    The helper import stays inside the test so this file remains collectible
+    while the upload acceptance predicate does not exist yet.
+    """
+    from mmrelay.matrix.outbound import accepted_upload_uri
+
+    assert accepted_upload_uri(upload_with("mxc://hs/media", 200)) == "mxc://hs/media"
+    assert accepted_upload_uri(upload_with("mxc://hs/media", 299)) == "mxc://hs/media"
+    assert accepted_upload_uri(upload_with("mxc://hs/media", 503)) is None
+    assert accepted_upload_uri(upload_with("mxc://hs/media", 300)) is None
+    # A bool transport status is not a hard HTTP status.
+    assert accepted_upload_uri(upload_with("mxc://hs/media", True)) is None
+    # A missing transport status is no status evidence at all.
+    assert accepted_upload_uri(UploadResponse("mxc://hs/media")) is None
+    # Differing explicit and transport statuses are conflicting evidence.
+    conflicting = upload_with("mxc://hs/media", 200)
+    conflicting.http_status = 500
+    assert accepted_upload_uri(conflicting) is None
+    # A bare stand-in is not an upload response.
+    assert (
+        accepted_upload_uri(
+            SimpleNamespace(
+                content_uri="mxc://hs/media",
+                transport_response=SimpleNamespace(status=200),
+            )
+        )
+        is None
+    )
+    # An empty or missing content URI proves nothing.
+    assert accepted_upload_uri(upload_with("", 200)) is None
+
+
+def test_mxc_uri_accepts_bracketed_ipv6_host():
+    """A bracketed IPv6 host with or without a port is a valid MXC locator.
+
+    The helper import stays inside the test so this file remains collectible
+    while the upload acceptance predicate does not exist yet.
+    """
+    from mmrelay.matrix.outbound import accepted_upload_uri
+
+    uri = "mxc://[2001:db8::1]:8448/AbC_123"
+    assert accepted_upload_uri(upload_with(uri, 200)) == uri
+    bare = "mxc://[2001:db8::1]/AbC_123"
+    assert accepted_upload_uri(upload_with(bare, 200)) == bare
+    full = "mxc://[2001:0db8:0000:0000:0000:0000:0000:0001]:8448/AbC_123"
+    assert accepted_upload_uri(upload_with(full, 200)) == full
+
+
+@pytest.mark.parametrize(
+    "uri",
+    [
+        "mxc://user@hs/media",  # userinfo
+        "mxc://user:pass@hs/media",  # userinfo with secret
+        "mxc://hs/media?x=1",  # query
+        "mxc://hs/media#frag",  # fragment
+        "mxc://hs/../media",  # traversal
+        "mxc://hs/a/b",  # extra path segment
+        "mxc://hs/a..b",  # ambiguous media id
+        "mxc://hs/med\x00ia",  # control character
+        " mxc://hs/media",  # leading whitespace
+        "mxc://hs/media ",  # trailing whitespace
+        "mxc://hs/me dia",  # embedded whitespace
+        "mxc://hs/media\n",  # trailing newline
+        "mxc://hs:0/media",  # port zero
+        "mxc://hs:65536/media",  # port above range
+        "mxc://hs:port/media",  # non-numeric port
+        "mxc://hs:123456/media",  # more than five digits
+        "mxc://[999.1.1.1]/media",  # invalid bracketed host
+        "mxc://[2001:db8::1:]/media",  # malformed IPv6 (trailing colon)
+        "mxc://[fe80::1%25eth0]/media",  # IPv6 zone escape
+        "mxc://hs/med%69a",  # percent escape
+        "mxc://hs/med\\ia",  # backslash
+        "mxc://a..b/media",  # empty DNS label
+        "mxc://-hs/media",  # label starting with a hyphen
+        "mxc://hs./media",  # trailing-dot label
+        "mxc://hs/",  # empty media id
+        "",  # empty URI
+        "https://hs/media",  # wrong scheme
+    ],
+)
+def test_upload_rejects_malformed_mxc_uris(uri):
+    """The MXC grammar is fail-closed: only the canonical locator shape passes.
+
+    The helper import stays inside the test so this file remains collectible
+    while the upload acceptance predicate does not exist yet.
+    """
+    from mmrelay.matrix.outbound import accepted_upload_uri
+
+    assert accepted_upload_uri(upload_with(uri, 200)) is None
