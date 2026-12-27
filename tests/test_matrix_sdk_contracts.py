@@ -128,6 +128,182 @@ def test_real_provider_delivers_classic_sync_callbacks_in_order(tmp_path: Path) 
     )
 
 
+def test_real_sdk_sync_error_callback_raises_and_drains_children(
+    tmp_path: Path,
+) -> None:
+    """A response callback that raises unwinds sync_forever with children drained.
+
+    Against the real SDK: a 503 sync poll is delivered to the registered
+    ``SyncError`` response callback as a returned error, MMRelay's
+    ``on_sync_error`` raises ``SyncPollFailed`` carrying the sanitized HTTP
+    status and errcode, ``sync_forever`` re-raises it, and a pending child
+    task (a hanging to-device send) is cancelled before the exception
+    leaves the coroutine.
+    """
+    run_sdk(
+        """
+        import asyncio
+        import json
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, SyncError
+
+        from mmrelay.matrix.client_config import build_matrix_client_config
+        from mmrelay.matrix.sync_failure import SyncPollFailed, on_sync_error
+
+        ERROR_BODY_503 = {"errcode": "M_UNKNOWN", "error": "simulated homeserver failure"}
+        SUCCESS_BODY = {
+            "next_batch": "sdk-drain-cursor",
+            "rooms": {"join": {}},
+            "to_device": {"events": []},
+        }
+
+        class _DummyToDeviceMessage:
+            type = "m.dummy"
+
+            def as_dict(self):
+                return {"content": {}}
+
+        async def main():
+            events = []
+            sync_count = {"n": 0}
+
+            async def request(*args, **kwargs):
+                path = args[1]
+                if "/sendToDevice" in path:
+                    try:
+                        await asyncio.Future()
+                    except asyncio.CancelledError:
+                        events.append("child-to-device-cancelled")
+                        raise
+                if "/sync" in path:
+                    sync_count["n"] += 1
+                    if sync_count["n"] > 1:
+                        return SimpleNamespace(
+                            status=503,
+                            content_type="application/json",
+                            content_disposition=None,
+                            json=AsyncMock(return_value=dict(ERROR_BODY_503)),
+                        )
+                return SimpleNamespace(
+                    status=200,
+                    content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value=dict(SUCCESS_BODY)),
+                )
+
+            client = AsyncClient(
+                "https://matrix.example.com",
+                store_path=str(sys.argv[1]),
+                config=build_matrix_client_config(e2ee_enabled=True),
+            )
+            client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+            client.client_session = SimpleNamespace(
+                request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False
+            )
+            assert client.olm is not None
+            client.olm.outgoing_to_device_messages.append(_DummyToDeviceMessage())
+            client.add_response_callback(on_sync_error, SyncError)
+
+            exit_exception = None
+            try:
+                await asyncio.wait_for(client.sync_forever(timeout=30000), timeout=20)
+                exit_exception = "sync_forever returned"
+            except asyncio.TimeoutError:
+                exit_exception = "sync_forever kept running"
+            except SyncPollFailed as exc:
+                exit_exception = {
+                    "type": type(exc).__name__,
+                    "status": exc.status,
+                    "errcode": exc.errcode,
+                    "retry_after": exc.retry_after,
+                }
+            except BaseException as exc:
+                exit_exception = f"{type(exc).__name__}: {exc}"
+            finally:
+                await client.close()
+                if client.store is not None:
+                    client.store.database.close()
+                events.append("observation-complete")
+
+            assert not isinstance(exit_exception, str), exit_exception
+            assert exit_exception["status"] == 503, exit_exception
+            assert exit_exception["errcode"] == "M_UNKNOWN", exit_exception
+            assert exit_exception["retry_after"] is None, exit_exception
+            assert events == [
+                "child-to-device-cancelled",
+                "observation-complete",
+            ], events
+            print(json.dumps({"exit": "SyncPollFailed", "events": events}))
+        asyncio.run(main())
+    """,
+        tmp_path,
+    )
+
+
+def test_real_sdk_parse_of_beyond_float_retry_after_reaches_callback(
+    tmp_path: Path,
+) -> None:
+    """An unbounded retry_after_ms integer parses through the SDK and surfaces.
+
+    The error schema types retry_after_ms as an unbounded integer, so a JSON
+    integer literal beyond float range arrives as a Python int. The callback
+    must raise SyncPollFailed with the unusable delay dropped — never
+    OverflowError — while a huge but float-representable delay stays
+    representable evidence.
+    """
+    run_sdk(
+        """
+        import asyncio
+        import json
+
+        from nio import SyncError
+
+        from mmrelay.matrix.sync_failure import SyncPollFailed, on_sync_error
+
+        async def main():
+            beyond_float = int("9" * 400)
+            body = {
+                "errcode": "M_LIMIT_EXCEEDED",
+                "error": "simulated rate limit",
+                "retry_after_ms": beyond_float,
+            }
+            response = SyncError.from_dict(json.loads(json.dumps(body)))
+            assert isinstance(response, SyncError)
+            assert response.retry_after_ms == beyond_float
+
+            raised = None
+            try:
+                await on_sync_error(response)
+            except SyncPollFailed as exc:
+                raised = exc
+            except BaseException as exc:  # noqa: BLE001 - pin the raised type
+                raised = exc
+            assert isinstance(raised, SyncPollFailed), repr(raised)
+            assert raised.status is None, raised.status
+            assert raised.errcode == "M_LIMIT_EXCEEDED", raised.errcode
+            assert raised.retry_after is None, raised.retry_after
+
+            representable = 10**300
+            body["retry_after_ms"] = representable
+            response = SyncError.from_dict(json.loads(json.dumps(body)))
+            raised = None
+            try:
+                await on_sync_error(response)
+            except SyncPollFailed as exc:
+                raised = exc
+            except BaseException as exc:  # noqa: BLE001 - pin the raised type
+                raised = exc
+            assert isinstance(raised, SyncPollFailed), repr(raised)
+            assert raised.retry_after == representable / 1000.0, raised.retry_after
+        asyncio.run(main())
+    """,
+        tmp_path,
+    )
+
+
 def test_real_initial_sync_invite_safe_retry_preserves_joined_room_encryption(
     tmp_path: Path,
 ) -> None:

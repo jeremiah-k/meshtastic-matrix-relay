@@ -96,6 +96,7 @@ def test_supervisor_runs_refresh_before_shutdown_signal():
     ):
         mock_matrix_client = AsyncMock()
         mock_matrix_client.add_event_callback = MagicMock()
+        mock_matrix_client.add_response_callback = MagicMock()
         mock_matrix_client.close = AsyncMock()
         mock_connect_matrix = AsyncMock(return_value=mock_matrix_client)
 
@@ -131,6 +132,7 @@ def test_returns_early_when_task_is_none():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     with (
@@ -193,6 +195,7 @@ def test_timeout_during_shutdown_cancels_task():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     with (
@@ -268,6 +271,7 @@ def test_check_connection_exception_is_raised_after_cleanup():
     ):
         mock_matrix_client = AsyncMock()
         mock_matrix_client.add_event_callback = MagicMock()
+        mock_matrix_client.add_response_callback = MagicMock()
         mock_matrix_client.close = AsyncMock()
         mock_matrix_client.sync_forever = AsyncMock(side_effect=_async_block_forever)
         mock_connect_matrix = AsyncMock(return_value=mock_matrix_client)
@@ -323,6 +327,7 @@ def test_check_connection_unexpected_return_is_raised_after_cleanup():
     ):
         mock_matrix_client = AsyncMock()
         mock_matrix_client.add_event_callback = MagicMock()
+        mock_matrix_client.add_response_callback = MagicMock()
         mock_matrix_client.close = AsyncMock()
         mock_matrix_client.sync_forever = AsyncMock(side_effect=_async_block_forever)
         mock_connect_matrix = AsyncMock(return_value=mock_matrix_client)
@@ -375,6 +380,7 @@ def test_exception_during_shutdown_wait_logs_error():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     with (
@@ -475,6 +481,7 @@ def test_cancelled_error_cancels_task_and_returns():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     with (
@@ -528,6 +535,7 @@ def test_task_with_exception_result_logs_error():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     with (
@@ -606,6 +614,7 @@ def test_exception_during_ensure_processor_started_raised():
 
         mock_matrix_client = AsyncMock()
         mock_matrix_client.add_event_callback = MagicMock()
+        mock_matrix_client.add_response_callback = MagicMock()
         mock_matrix_client.close = AsyncMock()
         mock_connect_matrix.return_value = mock_matrix_client
 

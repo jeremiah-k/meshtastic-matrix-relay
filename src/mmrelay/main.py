@@ -21,6 +21,7 @@ from nio import (
     RoomMessageEmote,
     RoomMessageNotice,
     RoomMessageText,
+    SyncError,
 )
 from nio.events.room_events import RoomMemberEvent
 
@@ -59,6 +60,7 @@ from mmrelay.constants.network import (
 from mmrelay.constants.queue import DEFAULT_MESSAGE_DELAY
 from mmrelay.db_utils import initialize_database, wipe_message_map
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.sync_failure import SyncPollFailed, cooldown_seconds, on_sync_error
 from mmrelay.matrix_utils import InviteMemberEvent  # type: ignore[attr-defined]
 from mmrelay.matrix_utils import (
     connect_matrix,
@@ -818,6 +820,15 @@ async def main(config: dict[str, Any]) -> None:
             cast(Any, on_invite), cast(Any, (InviteMemberEvent,))
         )
 
+        # Surface returned sync errors to the supervisor: the SDK delivers a
+        # failed poll to response callbacks as a SyncError and keeps polling
+        # on its own, so without this registration the supervisor never
+        # observes the failure. Registered once per client, before the sync
+        # supervision loop, so a restarted loop never accumulates callbacks.
+        matrix_client.add_response_callback(
+            cast(Any, on_sync_error), cast(Any, SyncError)
+        )
+
         # Handle signals differently based on the platform
         if sys.platform != WINDOWS_PLATFORM:
             signals = [signal.SIGINT, signal.SIGTERM]
@@ -1122,6 +1133,15 @@ async def main(config: dict[str, Any]) -> None:
                         # The sync outcome is handled by the standard loop below.
                         pass
                     else:
+                        # Readiness reflects startup and queue health, not the
+                        # delivery of any Matrix message. Once written it is
+                        # never revoked by later sync-poll failures; the
+                        # supervisor below retries those on its own cadence.
+                        # Before publication, a sync task that has already
+                        # failed withholds the ready file (the early-sync-
+                        # failure checks above, also reached by returned sync
+                        # errors), so a homeserver failing from the first poll
+                        # delays readiness by at most about one cooldown.
                         await asyncio.to_thread(_write_ready_file)
                         if shutdown_event.is_set():
                             # Avoid publishing stale readiness if shutdown raced
@@ -1194,6 +1214,28 @@ async def main(config: dict[str, Any]) -> None:
                         sync_task._exception_consumed = True  # type: ignore[attr-defined]
                         try:
                             await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    except SyncPollFailed as exc:
+                        # A returned SyncError surfaced by the response
+                        # callback. Wait out the server's retry cooldown
+                        # (never shorter than the floor below), interruptibly
+                        # by shutdown, then resume polling. This is a failed
+                        # poll, not lost credentials: the session is kept and
+                        # no re-authentication is attempted.
+                        sync_task._exception_consumed = True  # type: ignore[attr-defined]
+                        wait_seconds = cooldown_seconds(exc.retry_after)
+                        matrix_logger.warning(
+                            "Matrix sync poll failed (status=%s, errcode=%s); "
+                            "retrying in %.1f seconds",
+                            exc.status,
+                            exc.errcode,
+                            wait_seconds,
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                shutdown_event.wait(), timeout=wait_seconds
+                            )
                         except asyncio.TimeoutError:
                             pass
                     except (ConnectionError, OSError, RuntimeError, ValueError):
