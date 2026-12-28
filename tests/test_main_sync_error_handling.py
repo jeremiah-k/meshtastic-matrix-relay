@@ -10,6 +10,8 @@ Covers:
 """
 
 import asyncio
+import threading
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -18,7 +20,7 @@ import pytest
 from aiohttp import ClientError
 
 from mmrelay.constants.network import CONNECTION_TYPE_SERIAL
-from mmrelay.main import main
+from mmrelay.main import _wait_for_startup_drain_completion, main
 from tests._test_main_helpers import (
     _async_noop,
 )
@@ -174,6 +176,12 @@ async def _run_main_with_fake_sync(
     *,
     shorten_waits_to: float | None = None,
     interrupt_first_cooldown: bool = False,
+    ready_file_path: Path | None = None,
+    ready_heartbeat_seconds: int | None = None,
+    startup_drain_event: threading.Event | None = None,
+    poll_gate: asyncio.Event | None = None,
+    sync_failed_event: asyncio.Event | None = None,
+    before_ready_file_write: Any = None,
 ) -> dict[str, Any]:
     """
     Run main() with a fake sync_forever emulating the SDK's sync contract.
@@ -193,6 +201,7 @@ async def _run_main_with_fake_sync(
     real_wait_for = asyncio.wait_for
     interrupt_state = {"scheduled": False}
     global_poll = {"n": 0}
+    ready_path = Path(ready_file_path) if ready_file_path is not None else None
 
     def _capture_event(*_args: Any, **_kwargs: Any) -> asyncio.Event:
         event = real_event_cls()
@@ -212,14 +221,25 @@ async def _run_main_with_fake_sync(
         while True:
             poll = global_poll["n"] + 1
             global_poll["n"] = poll
+            if ready_path is not None:
+                timeline.append(("marker", ready_path.exists()))
             timeline.append(("poll", poll))
             outcome = poll_outcomes.get(poll, "shutdown")
+            if outcome == "gated_error":
+                assert poll_gate is not None
+                await poll_gate.wait()
+                outcome = "error"
             if outcome == "error":
                 timeline.append(("error-response", poll))
                 # nio dispatches a returned SyncError through the registered
                 # response callbacks; a raise unwinds sync_forever.
                 for callback, _cb_filter in registered:
-                    await callback(error_response)
+                    try:
+                        await callback(error_response)
+                    except BaseException:
+                        if sync_failed_event is not None:
+                            sync_failed_event.set()
+                        raise
             elif outcome == "shutdown":
                 timeline.append(("shutdown-request", poll))
                 _set_all_events()
@@ -234,6 +254,8 @@ async def _run_main_with_fake_sync(
     mock_matrix_client.close = AsyncMock()
 
     def _recording_wait_for(awaitable: Any, timeout: Any = None, **kwargs: Any) -> Any:
+        if ready_path is not None:
+            timeline.append(("marker", ready_path.exists()))
         timeline.append(("wait", timeout))
         if interrupt_first_cooldown and timeout is not None and timeout >= 2.0:
             # The supervisor's cooldown wait is the only multi-second wait in
@@ -247,6 +269,13 @@ async def _run_main_with_fake_sync(
             if effective > shorten_waits_to:
                 effective = shorten_waits_to
         return real_wait_for(awaitable, timeout=effective, **kwargs)
+
+    async def _to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+        if before_ready_file_write is not None and (
+            getattr(func, "__name__", "") == "_write_ready_file"
+        ):
+            await before_ready_file_write()
+        return inline_to_thread(func, *args, **kwargs)
 
     config = {
         "matrix_rooms": [{"id": "!room:matrix.org"}],
@@ -284,9 +313,21 @@ async def _run_main_with_fake_sync(
             "mmrelay.main.asyncio.get_running_loop",
             side_effect=make_patched_get_running_loop(),
         ),
-        patch("mmrelay.main.asyncio.to_thread", side_effect=inline_to_thread),
+        patch("mmrelay.main.asyncio.to_thread", new=_to_thread),
         patch("mmrelay.main.asyncio.Event", side_effect=_capture_event),
         patch("mmrelay.main.asyncio.wait_for", new=_recording_wait_for),
+        patch(
+            "mmrelay.main.meshtastic_utils.get_startup_drain_complete_event",
+            return_value=startup_drain_event,
+        ),
+        patch(
+            "mmrelay.main._ready_file_path",
+            str(ready_file_path) if ready_file_path is not None else None,
+        ),
+        patch(
+            "mmrelay.main._ready_heartbeat_seconds",
+            ready_heartbeat_seconds if ready_heartbeat_seconds is not None else 0,
+        ),
         patch("mmrelay.main.matrix_logger") as mock_logger,
     ):
         mock_queue = MagicMock()
@@ -611,6 +652,8 @@ def test_cooldown_seconds_never_goes_below_floor_or_caps_valid_delays() -> None:
     assert cooldown_seconds(4.0) == 5.0
     assert cooldown_seconds(5.0) == 5.0
     assert cooldown_seconds(45.0) == 45.0
+    huge_seconds = 10**300 / 1000.0
+    assert cooldown_seconds(huge_seconds) == huge_seconds
 
 
 def test_beyond_float_retry_after_keeps_floor_cadence_without_escaping() -> None:
@@ -645,3 +688,176 @@ def test_beyond_float_retry_after_keeps_floor_cadence_without_escaping() -> None
     assert "errcode=M_LIMIT_EXCEEDED" in sanitized[0]
     assert "retrying in 5.0 seconds" in sanitized[0]
     assert result["exceptions"] == []
+
+
+@pytest.mark.asyncio
+async def test_startup_drain_wait_ignores_only_transient_sync_poll_failure(
+    reset_meshtastic_globals, monkeypatch
+) -> None:
+    """A completed transient poll failure still waits for the drain prerequisite."""
+    import mmrelay.main as main_module
+    from mmrelay.matrix.sync_failure import SyncPollFailed
+
+    drain_event = threading.Event()
+    monkeypatch.setattr(
+        main_module.meshtastic_utils,
+        "get_startup_drain_complete_event",
+        lambda: drain_event,
+    )
+    monkeypatch.setattr(main_module, "_STARTUP_DRAIN_WAIT_POLL_SECS", 0.01)
+
+    async def _raise_transient() -> None:
+        raise SyncPollFailed(status=429, errcode="M_LIMIT_EXCEEDED")
+
+    transient_task = asyncio.create_task(_raise_transient())
+    await asyncio.sleep(0)
+    assert transient_task.done()
+
+    shutdown_event = asyncio.Event()
+    drain_wait = asyncio.create_task(
+        _wait_for_startup_drain_completion(shutdown_event, sync_task=transient_task)
+    )
+    await asyncio.sleep(0.03)
+    assert not drain_wait.done()
+
+    shutdown_event.set()
+    await asyncio.wait_for(drain_wait, timeout=1.0)
+
+    drain_event.clear()
+    shutdown_event.clear()
+    drain_wait = asyncio.create_task(
+        _wait_for_startup_drain_completion(shutdown_event, sync_task=transient_task)
+    )
+    await asyncio.sleep(0.03)
+    assert not drain_wait.done()
+    drain_event.set()
+    await asyncio.wait_for(drain_wait, timeout=1.0)
+
+    async def _raise_permanent() -> None:
+        raise ConnectionError("permanent sync failure")
+
+    permanent_task = asyncio.create_task(_raise_permanent())
+    await asyncio.sleep(0)
+    drain_event.clear()
+    await asyncio.wait_for(
+        _wait_for_startup_drain_completion(asyncio.Event(), sync_task=permanent_task),
+        timeout=1.0,
+    )
+
+    await asyncio.gather(transient_task, permanent_task, return_exceptions=True)
+
+
+def test_transient_sync_poll_failure_does_not_withhold_ready_marker(
+    tmp_path: Path,
+) -> None:
+    """Transient poll failures publish and keep readiness across cooldowns."""
+    drain_event = threading.Event()
+    drain_event.set()
+    ready_path = tmp_path / "ready"
+
+    result = _run_scenario(
+        poll_outcomes={1: "error", 2: "error", 3: "success"},
+        error_response=_make_error_response(
+            http_status=429,
+            errcode="M_LIMIT_EXCEEDED",
+            retry_after_ms=600000,
+        ),
+        shorten_waits_to=0.05,
+        ready_file_path=ready_path,
+        ready_heartbeat_seconds=0,
+        startup_drain_event=drain_event,
+    )
+
+    timeline = result["timeline"]
+    assert _waits_between_error_and_next_poll(timeline) == [600.0, 600.0]
+    cooldown_indices = [
+        index
+        for index, (kind, value) in enumerate(timeline)
+        if kind == "wait" and value == 600.0
+    ]
+    assert len(cooldown_indices) == 2
+    for index in cooldown_indices:
+        assert timeline[index - 1] == ("marker", True)
+    assert timeline[timeline.index(("poll", 3)) - 1] == ("marker", True)
+
+    sanitized = [w for w in result["warnings"] if "sync poll failed" in w]
+    assert len(sanitized) == 2
+    assert result["exceptions"] == []
+    assert not ready_path.exists()
+
+
+def test_returned_sync_error_during_ready_write_keeps_marker(tmp_path: Path) -> None:
+    """A transient failure during ready-file creation must not remove the marker."""
+    drain_event = threading.Event()
+    drain_event.set()
+    ready_path = tmp_path / "ready"
+    poll_gate = asyncio.Event()
+    sync_failed = asyncio.Event()
+
+    async def _fail_sync_during_ready_write() -> None:
+        poll_gate.set()
+        await sync_failed.wait()
+
+    result = _run_scenario(
+        poll_outcomes={1: "gated_error", 2: "success"},
+        error_response=_make_error_response(
+            http_status=429,
+            errcode="M_LIMIT_EXCEEDED",
+            retry_after_ms=45000,
+        ),
+        shorten_waits_to=0.05,
+        ready_file_path=ready_path,
+        ready_heartbeat_seconds=0,
+        startup_drain_event=drain_event,
+        poll_gate=poll_gate,
+        sync_failed_event=sync_failed,
+        before_ready_file_write=_fail_sync_during_ready_write,
+    )
+
+    timeline = result["timeline"]
+    assert _waits_between_error_and_next_poll(timeline) == [45.0]
+    cooldown_index = timeline.index(("wait", 45.0))
+    assert timeline[cooldown_index - 1] == ("marker", True)
+    assert timeline[timeline.index(("poll", 2)) - 1] == ("marker", True)
+    sanitized = [w for w in result["warnings"] if "sync poll failed" in w]
+    assert len(sanitized) == 1
+    assert result["exceptions"] == []
+    assert not ready_path.exists()
+
+
+def test_huge_representable_retry_after_is_honored_and_shutdown_interrupts(
+    tmp_path: Path,
+) -> None:
+    """A huge representable delay uses a real timer and shutdown still cancels it."""
+    drain_event = threading.Event()
+    drain_event.set()
+    ready_path = tmp_path / "ready"
+    huge_seconds = 10**300 / 1000.0
+
+    result = _run_scenario(
+        poll_outcomes={1: "error"},
+        error_response=_make_error_response(
+            http_status=429,
+            errcode="M_LIMIT_EXCEEDED",
+            retry_after_ms=10**300,
+        ),
+        ready_file_path=ready_path,
+        ready_heartbeat_seconds=0,
+        startup_drain_event=drain_event,
+        interrupt_first_cooldown=True,
+    )
+
+    timeline = result["timeline"]
+    assert [entry for entry in timeline if entry[0] == "poll"] == [("poll", 1)]
+    assert ("error-response", 1) in timeline
+    huge_wait_index = timeline.index(("wait", huge_seconds))
+    assert huge_wait_index > timeline.index(("error-response", 1))
+    assert timeline[huge_wait_index - 1] == ("marker", True)
+    assert not any(kind == "shutdown-request" for kind, _ in timeline)
+
+    sanitized = [w for w in result["warnings"] if "sync poll failed" in w]
+    assert len(sanitized) == 1
+    assert "status=429" in sanitized[0]
+    assert "errcode=M_LIMIT_EXCEEDED" in sanitized[0]
+    assert result["exceptions"] == []
+    assert not ready_path.exists()

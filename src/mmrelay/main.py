@@ -230,6 +230,15 @@ async def _ready_heartbeat(shutdown_event: asyncio.Event) -> None:
             continue
 
 
+def _sync_task_ended_with_poll_failure(
+    sync_task: asyncio.Task[Any] | None,
+) -> bool:
+    """Return True when a finished sync task only reported a transient poll failure."""
+    if sync_task is None or not sync_task.done() or sync_task.cancelled():
+        return False
+    return isinstance(sync_task.exception(), SyncPollFailed)
+
+
 async def _wait_for_startup_drain_completion(
     shutdown_event: asyncio.Event,
     sync_task: asyncio.Task[Any] | None = None,
@@ -260,7 +269,8 @@ async def _wait_for_startup_drain_completion(
         if drain_complete_event.is_set():
             return
         if sync_task is not None and sync_task.done():
-            return
+            if not _sync_task_ended_with_poll_failure(sync_task):
+                return
         try:
             await asyncio.wait_for(
                 shutdown_event.wait(),
@@ -1130,20 +1140,24 @@ async def main(config: dict[str, Any]) -> None:
                                 "Skipping readiness publication because shutdown was requested during startup"
                             )
                             startup_ready_skipped_logged = True
-                    elif sync_task.done():
-                        # Do not publish readiness after an early sync failure.
-                        # The sync outcome is handled by the standard loop below.
+                    elif sync_task.done() and not _sync_task_ended_with_poll_failure(
+                        sync_task
+                    ):
+                        # Do not publish readiness after a non-retryable early
+                        # sync failure. The sync outcome is handled by the
+                        # standard loop below. A returned SyncError surfaced as
+                        # SyncPollFailed is a transient poll failure retried by
+                        # the supervisor; it must not couple startup readiness
+                        # to the homeserver's poll cooldown.
                         pass
                     else:
-                        # Readiness reflects startup and queue health, not the
-                        # delivery of any Matrix message. Once written it is
-                        # never revoked by later sync-poll failures; the
-                        # supervisor below retries those on its own cadence.
-                        # Before publication, a sync task that has already
-                        # failed withholds the ready file (the early-sync-
-                        # failure checks above, also reached by returned sync
-                        # errors), so a homeserver failing from the first poll
-                        # delays readiness by at most about one cooldown.
+                        # Readiness reflects startup and queue health, not
+                        # delivery of any Matrix message or a successful Matrix
+                        # poll. Once written it is never revoked by later
+                        # sync-poll failures; the supervisor below retries
+                        # those on its own cadence. Transient returned poll
+                        # failures do not withhold the marker; shutdown and
+                        # genuine early failures still do.
                         await asyncio.to_thread(_write_ready_file)
                         if shutdown_event.is_set():
                             # Avoid publishing stale readiness if shutdown raced
@@ -1154,10 +1168,14 @@ async def main(config: dict[str, Any]) -> None:
                                     "Skipping readiness publication because shutdown was requested during startup"
                                 )
                                 startup_ready_skipped_logged = True
-                        elif sync_task.done():
+                        elif (
+                            sync_task.done()
+                            and not _sync_task_ended_with_poll_failure(sync_task)
+                        ):
                             # Sync failed while ready-file write was in flight.
                             # Remove stale readiness marker and let failure
-                            # handling below process the sync outcome.
+                            # handling below process the sync outcome. A
+                            # transient poll failure keeps the marker.
                             await asyncio.to_thread(_remove_ready_file)
                         else:
                             logger.info("Relay startup complete")
