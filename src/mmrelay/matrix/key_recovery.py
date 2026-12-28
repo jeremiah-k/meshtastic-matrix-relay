@@ -5,16 +5,21 @@ one failed decryption waited on a to-device send, no later callback ran, and
 a burst of undecryptable events serialized behind it. This module owns that
 work instead: a scheduler bound to one Matrix client that admits at most
 ``max_active`` concurrent key requests with at most ``max_waiting`` queued
-sessions, deduplicates per session against the SDK's own outstanding-request
-registry, and drains on client close before the crypto store is released.
+sessions, deduplicates per room and session against the SDK's own
+outstanding-request registry, and drains on client close before the crypto
+store is released.
 
-Recovery uses the SDK's ``request_room_key`` only. An SDK-pending request,
-including one left over from a previous process, is a deduplicated no-op:
-there is no wait, no manual resend, no expiry, and no mutation of SDK
-queues. A pending condition that persists is reported through a
-rate-limited sanitized diagnostic for operator investigation instead of an
-automatic replay. Logs carry event and room identifiers only — never
-session ids, keys, or message content.
+Recovery uses the SDK's ``request_room_key`` only. An SDK-pending request
+for the same room, including one left over from a previous process, is a
+deduplicated no-op: there is no wait, no manual resend, no expiry, and no
+mutation of SDK queues. A session id inside an undecryptable event is not
+authenticated until the event decrypts, so dedup and suppression state is
+keyed by room and session together and never persists beyond this
+scheduler and the SDK's own registry: a same-id entry from a different
+room never suppresses this room's recovery. A pending condition that
+persists is reported through a rate-limited sanitized diagnostic for
+operator investigation instead of an automatic replay. Logs carry event
+and room identifiers only — never session ids, keys, or message content.
 """
 
 from __future__ import annotations
@@ -185,9 +190,9 @@ class MissingSessionRecovery:
         self._max_waiting = max_waiting
         self._max_attempts = max_attempts
         self._attempt_timeout = attempt_timeout
-        self._active: dict[str, asyncio.Task[None]] = {}
-        self._waiting: OrderedDict[str, tuple[Any, str]] = OrderedDict()
-        self._pending_observations: dict[str, int] = {}
+        self._active: dict[tuple[str, str], asyncio.Task[None]] = {}
+        self._waiting: OrderedDict[tuple[str, str], tuple[Any, str]] = OrderedDict()
+        self._pending_observations: dict[tuple[str, str], int] = {}
         self._admitting = True
         self._overflow_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
         self._pending_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
@@ -216,13 +221,17 @@ class MissingSessionRecovery:
                 getattr(event, "event_id", None),
             )
             return
-        if session_id in self._active or session_id in self._waiting:
+        # One room's in-flight or queued work must not suppress another
+        # room's recovery for a same-id session: the id is unauthenticated
+        # until the event decrypts, so the dedup key carries both.
+        key = (room_id, session_id)
+        if key in self._active or key in self._waiting:
             self._logger.debug(
                 "Key recovery already scheduled for event %s", event.event_id
             )
             return
-        if session_id in self._sdk_pending_requests():
-            self._observe_pending(session_id, event, room_id)
+        if self._is_sdk_pending(session_id, room_id):
+            self._observe_pending(key, event, room_id)
             return
         client = self._client_object()
         if client is None:
@@ -257,9 +266,9 @@ class MissingSessionRecovery:
                         event.event_id,
                     )
                 return
-            self._waiting[session_id] = (event, room_id)
+            self._waiting[key] = (event, room_id)
             return
-        self._start(session_id, event, room_id)
+        self._start(key, event, room_id)
 
     async def drain(self) -> None:
         """Stop admission, cancel in-flight recoveries, and wait for them to finish.
@@ -285,6 +294,22 @@ class MissingSessionRecovery:
         requests = getattr(client, "outgoing_key_requests", None)
         return requests if isinstance(requests, dict) else {}
 
+    def _is_sdk_pending(self, session_id: str, room_id: str) -> bool:
+        """Return whether the SDK already holds this room's key request.
+
+        The SDK's registry is keyed by session id, but each entry names the
+        room its request was built for. An entry that names a different
+        room does not suppress this room's request: the session id inside
+        an undecryptable event is unauthenticated, so two rooms can carry
+        the same id and only the entry's own room is corroborated. An
+        entry that carries no room evidence stays a no-op for safety.
+        """
+        entry = self._sdk_pending_requests().get(session_id)
+        if entry is None:
+            return False
+        entry_room = getattr(entry, "room_id", None)
+        return entry_room is None or entry_room == room_id
+
     def _recovery_ready(self, client: Any) -> bool:
         """Require a logged-in client with an identity and loaded SDK crypto."""
         if not getattr(client, "user_id", None):
@@ -297,16 +322,16 @@ class MissingSessionRecovery:
             return False
         return True
 
-    def _observe_pending(self, session_id: str, event: Any, room_id: str) -> None:
-        """Record a dedup no-op against an SDK-pending session.
+    def _observe_pending(self, key: tuple[str, str], event: Any, room_id: str) -> None:
+        """Record a dedup no-op against an SDK-pending room-session pair.
 
         No wait, resend, expiry, or queue mutation. Once the condition
         persists across enough observations, emit one rate-limited
         sanitized diagnostic for operator investigation.
         """
-        count = self._pending_observations.get(session_id, 0) + 1
-        self._pending_observations[session_id] = count
-        self._prune_pending_observations(session_id)
+        count = self._pending_observations.get(key, 0) + 1
+        self._pending_observations[key] = count
+        self._prune_pending_observations(key)
         self._logger.debug(
             "Key request for event %s is already pending in the SDK; not resending",
             event.event_id,
@@ -321,51 +346,51 @@ class MissingSessionRecovery:
                 event.event_id,
             )
 
-    def _prune_pending_observations(self, current_session_id: str) -> None:
+    def _prune_pending_observations(self, current_key: tuple[str, str]) -> None:
         """Drop observation entries the SDK registry no longer supports.
 
         The SDK's outstanding-request registry is the truth for resolution:
-        an entry whose session is no longer pending has served its purpose
-        and must not accumulate for the process lifetime. Entries beyond the
-        cap are evicted oldest-first, keeping the session under observation.
-        Neither prune changes the dedup contract: an SDK-pending session
-        stays a no-op — no wait, resend, expiry, or queue mutation — and a
-        resolved session simply becomes recoverable again.
+        an entry whose room-session pair is no longer pending has served its
+        purpose and must not accumulate for the process lifetime. Entries
+        beyond the cap are evicted oldest-first, keeping the pair under
+        observation. Neither prune changes the dedup contract: an
+        SDK-pending pair stays a no-op — no wait, resend, expiry, or queue
+        mutation — and a resolved pair simply becomes recoverable again.
         """
-        registry = self._sdk_pending_requests()
-        for session_id in [
-            session_id
-            for session_id in self._pending_observations
-            if session_id not in registry
+        for key in [
+            key
+            for key in self._pending_observations
+            if not self._is_sdk_pending(key[1], key[0])
         ]:
-            del self._pending_observations[session_id]
+            del self._pending_observations[key]
         while len(self._pending_observations) > _PENDING_OBSERVATIONS_LIMIT:
-            for session_id in self._pending_observations:
-                if session_id != current_session_id:
-                    del self._pending_observations[session_id]
+            for key in self._pending_observations:
+                if key != current_key:
+                    del self._pending_observations[key]
                     break
             else:
                 break
 
-    def _start(self, session_id: str, event: Any, room_id: str) -> None:
-        task = asyncio.create_task(self._recover(session_id, event, room_id))
-        self._active[session_id] = task
+    def _start(self, key: tuple[str, str], event: Any, room_id: str) -> None:
+        task = asyncio.create_task(self._recover(key, event, room_id))
+        self._active[key] = task
 
-    def _finish(self, session_id: str) -> None:
-        """Release the session's slot and start queued work in arrival order."""
-        self._active.pop(session_id, None)
+    def _finish(self, key: tuple[str, str]) -> None:
+        """Release the room-session pair's slot and start queued work in arrival order."""
+        self._active.pop(key, None)
         if not self._admitting:
             return
         while self._waiting and len(self._active) < self._max_active:
-            next_session, (next_event, next_room) = self._waiting.popitem(last=False)
-            self._start(next_session, next_event, next_room)
+            next_key, (next_event, next_room) = self._waiting.popitem(last=False)
+            self._start(next_key, next_event, next_room)
 
     def _is_benign_duplicate(self, session_id: str, exc: BaseException) -> bool:
         """Treat the SDK's duplicate raise as benign only when corroborated."""
         return str(exc) == _DEDUP_MESSAGE and session_id in self._sdk_pending_requests()
 
-    async def _recover(self, session_id: str, event: Any, room_id: str) -> None:
-        """Run the bounded attempt loop for one session with one transaction id."""
+    async def _recover(self, key: tuple[str, str], event: Any, room_id: str) -> None:
+        """Run the bounded attempt loop for one room-session pair with one transaction id."""
+        session_id = key[1]
         client = self._client_object()
         if client is None:
             # The client was collected mid-flight; drop the work quietly.
@@ -494,7 +519,7 @@ class MissingSessionRecovery:
         except asyncio.CancelledError:
             raise
         finally:
-            self._finish(session_id)
+            self._finish(key)
 
 
 _recoveries: "weakref.WeakKeyDictionary[object, MissingSessionRecovery]" = (

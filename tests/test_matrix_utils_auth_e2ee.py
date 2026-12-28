@@ -5,6 +5,7 @@ import contextlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -276,6 +277,92 @@ async def test_missing_session_burst_and_duplicate_limits():
     await _pump_loops()
     assert len(requested_sessions) == 36  # 4 active + 32 waiting, never the overflow
     assert logger.warning.call_count == 1  # still a single rate-limited warning
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_same_session_id_across_rooms_does_not_suppress_recovery():
+    """Two rooms carrying one session id recover independently.
+
+    The session id inside an undecryptable event is unauthenticated until
+    the event decrypts, so the same id in two rooms is not a duplicate:
+    the first room's recovery must never suppress the second room's.
+    """
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    sent_events: list[Any] = []
+    loop = asyncio.get_running_loop()
+    barrier = loop.create_future()
+
+    async def hold_request(event, tx_id=None):
+        sent_events.append(event)
+        await barrier
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room-a", "m.megolm.v1.aes-sha2"
+        )
+
+    client.request_room_key = hold_request
+    recovery = MissingSessionRecovery(client, MagicMock())
+
+    recovery.request(_make_session_event("session-shared"), "!room-a")
+    await _await_condition(lambda: len(sent_events) == 1)
+
+    # Same id, different room: the in-flight first request must not
+    # suppress this one.
+    recovery.request(_make_session_event("session-shared"), "!room-b")
+    await _pump_loops()
+    assert len(sent_events) == 2
+
+    # The first room is still deduplicated against its own in-flight work.
+    recovery.request(_make_session_event("session-shared"), "!room-a")
+    await _pump_loops()
+    assert len(sent_events) == 2
+
+    barrier.set_result(None)
+    await _pump_loops()
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_sdk_pending_entry_for_another_room_does_not_suppress_recovery():
+    """An SDK-pending request corroborates only its own room.
+
+    The registry entry names the room the request was built for; a
+    same-id entry for another room must not turn this room's decryption
+    failure into a dedup no-op.
+    """
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {
+        "session-shared": SimpleNamespace(room_id="!room-a"),
+    }
+    transmitted: list[str] = []
+
+    async def request_room_key(event, tx_id=None):
+        transmitted.append(event.session_id)
+        return None
+
+    client.request_room_key = request_room_key
+    recovery = MissingSessionRecovery(client, MagicMock())
+
+    # The room the SDK entry was built for stays a dedup no-op.
+    recovery.request(_make_session_event("session-shared"), "!room-a")
+    await _pump_loops()
+    assert transmitted == []
+
+    # A different room's same-id event must still attempt recovery.
+    recovery.request(_make_session_event("session-shared"), "!room-b")
+    await _await_condition(lambda: transmitted == ["session-shared"])
     await recovery.drain()
     assert not _other_tasks()
 
@@ -738,14 +825,16 @@ async def test_missing_session_recovery_drops_observations_once_resolved():
         recovery.request(_make_session_event("session-resolved"), "!room:example.org")
     await _pump_loops()
     assert transmitted == []  # a pending SDK request is never replayed
-    assert recovery._pending_observations == {"session-resolved": 3}
+    assert recovery._pending_observations == {
+        ("!room:example.org", "session-resolved"): 3
+    }
 
     # The SDK resolves its request; observing a fresh pending session
     # prunes the resolved one.
     client.outgoing_key_requests = {"session-fresh": object()}
     recovery.request(_make_session_event("session-fresh"), "!room:example.org")
     await _pump_loops()
-    assert recovery._pending_observations == {"session-fresh": 1}
+    assert recovery._pending_observations == {("!room:example.org", "session-fresh"): 1}
     assert transmitted == []
     await recovery.drain()
 
@@ -785,8 +874,8 @@ async def test_missing_session_recovery_bounds_pending_observations():
     assert len(recovery._pending_observations) == _PENDING_OBSERVATIONS_LIMIT
     # The most recent sessions keep their observations; the oldest were
     # evicted in arrival order.
-    assert "session-63" in recovery._pending_observations
-    assert "session-00" not in recovery._pending_observations
+    assert ("!room:example.org", "session-63") in recovery._pending_observations
+    assert ("!room:example.org", "session-00") not in recovery._pending_observations
     await recovery.drain()
 
 
