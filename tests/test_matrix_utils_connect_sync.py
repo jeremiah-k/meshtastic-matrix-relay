@@ -362,7 +362,11 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
 
     # The suite mocks the nio package without its responses submodule, so the
     # invite-ignoring fallback's `import nio.responses` needs a stub module
-    # whose SyncResponse carries the descriptor the real SDK defines.
+    # whose SyncResponse carries the descriptor the real SDK defines. The
+    # mocked parent module auto-creates a MagicMock for any missing
+    # attribute, and `import nio.responses as ...` binds the parent
+    # attribute first, so the stub must be bound both in sys.modules and on
+    # the parent module; otherwise the fallback patches a throwaway mock.
     stub_responses = types.ModuleType("nio.responses")
 
     def _sentinel_get_invite_state(parsed_dict):
@@ -375,6 +379,7 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
     )
     stub_responses.SyncResponse = stub_sync_response
     monkeypatch.setitem(sys.modules, "nio.responses", stub_responses)
+    monkeypatch.setattr(sys.modules["nio"], "responses", stub_responses, raising=False)
     original_descriptor = vars(stub_sync_response).get("_get_invite_state")
 
     def validation_error() -> jsonschema.exceptions.ValidationError:
@@ -388,9 +393,15 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
     def make_client_with_recording_sync(outcomes, loaded_sync_token):
         """Build a mock client whose sync raises/returns outcomes in order and records kwargs."""
         sync_calls: list[dict] = []
+        descriptor_snapshots: list[object] = []
 
         async def recording_sync(**kwargs):
             sync_calls.append(kwargs)
+            # Snapshot the stub descriptor at each sync so the assertions can
+            # prove the fallback patched this class instead of a mock.
+            descriptor_snapshots.append(
+                vars(stub_sync_response).get("_get_invite_state")
+            )
             outcome = outcomes[len(sync_calls) - 1]
             if isinstance(outcome, BaseException):
                 raise outcome
@@ -405,7 +416,7 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
             return_value=SimpleNamespace(displayname="Bot")
         )
         mock_client.close = AsyncMock()
-        return mock_client, sync_calls
+        return mock_client, sync_calls, descriptor_snapshots
 
     with (
         patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
@@ -429,9 +440,11 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
     ):
         # Scenario 1: saved token loaded; both retry sites keep full state and
         # the loaded cursor survives the retries (no clearing).
-        mock_client, sync_calls = make_client_with_recording_sync(
-            [validation_error(), validation_error(), SimpleNamespace()],
-            "saved-cursor",
+        mock_client, sync_calls, descriptor_during_sync = (
+            make_client_with_recording_sync(
+                [validation_error(), validation_error(), SimpleNamespace()],
+                "saved-cursor",
+            )
         )
 
         def fake_async_client(*_args, **_kwargs):
@@ -449,12 +462,16 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
         assert mock_client.loaded_sync_token == "saved-cursor"
         assert "mmrelay_sync_filter" in mock_client.__dict__
         assert "mmrelay_first_sync_filter" in mock_client.__dict__
+        # The first two syncs ran unpatched; the fallback patched this class
+        # during the third and restored it afterwards.
+        assert descriptor_during_sync[:2] == [original_descriptor, original_descriptor]
+        assert descriptor_during_sync[2] is not original_descriptor
         assert vars(stub_sync_response).get("_get_invite_state") is original_descriptor
         matrix_utils_module.matrix_client = None
 
         # Scenario 2 (no-token control): retries still keep full state when no
         # cursor was loaded, and nothing invents or clears one.
-        mock_client_no_token, sync_calls_no_token = make_client_with_recording_sync(
+        mock_client_no_token, sync_calls_no_token, _ = make_client_with_recording_sync(
             [validation_error(), validation_error(), SimpleNamespace()],
             "",
         )
@@ -474,9 +491,11 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
         # Scenario 3: cancellation inside the invite-ignoring fallback must
         # propagate, close the client, restore the patched descriptor, and
         # leave the saved cursor untouched.
-        mock_client_cancelled, _sync_calls_cancelled = make_client_with_recording_sync(
-            [validation_error(), validation_error(), asyncio.CancelledError()],
-            "saved-cursor",
+        mock_client_cancelled, _sync_calls_cancelled, descriptor_during_cancel = (
+            make_client_with_recording_sync(
+                [validation_error(), validation_error(), asyncio.CancelledError()],
+                "saved-cursor",
+            )
         )
 
         def fake_async_client_cancelled(*_args, **_kwargs):
@@ -488,6 +507,9 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
 
         assert mock_client_cancelled.close.await_count == 1
         assert mock_client_cancelled.loaded_sync_token == "saved-cursor"
+        # Cancellation struck inside the patch window, yet the descriptor is
+        # restored on the same class the fallback patched.
+        assert descriptor_during_cancel[2] is not original_descriptor
         assert vars(stub_sync_response).get("_get_invite_state") is original_descriptor
 
 
