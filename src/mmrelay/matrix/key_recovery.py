@@ -122,6 +122,11 @@ _DEDUP_MESSAGE = "A key sharing request is already sent out for this session id.
 _PENDING_DIAGNOSTIC_THRESHOLD = 3
 _RATE_LIMIT_SECONDS = 300.0
 
+# Hard cap on remembered SDK-pending observations, matching the scheduler's
+# waiting-queue bound. Pruning to the SDK registry keeps this small in
+# practice; the cap only backstops a pathological registry.
+_PENDING_OBSERVATIONS_LIMIT = 32
+
 __all__ = [
     "LocalProtocolError",
     "MissingSessionRecovery",
@@ -301,6 +306,7 @@ class MissingSessionRecovery:
         """
         count = self._pending_observations.get(session_id, 0) + 1
         self._pending_observations[session_id] = count
+        self._prune_pending_observations(session_id)
         self._logger.debug(
             "Key request for event %s is already pending in the SDK; not resending",
             event.event_id,
@@ -314,6 +320,32 @@ class MissingSessionRecovery:
                 count,
                 event.event_id,
             )
+
+    def _prune_pending_observations(self, current_session_id: str) -> None:
+        """Drop observation entries the SDK registry no longer supports.
+
+        The SDK's outstanding-request registry is the truth for resolution:
+        an entry whose session is no longer pending has served its purpose
+        and must not accumulate for the process lifetime. Entries beyond the
+        cap are evicted oldest-first, keeping the session under observation.
+        Neither prune changes the dedup contract: an SDK-pending session
+        stays a no-op — no wait, resend, expiry, or queue mutation — and a
+        resolved session simply becomes recoverable again.
+        """
+        registry = self._sdk_pending_requests()
+        for session_id in [
+            session_id
+            for session_id in self._pending_observations
+            if session_id not in registry
+        ]:
+            del self._pending_observations[session_id]
+        while len(self._pending_observations) > _PENDING_OBSERVATIONS_LIMIT:
+            for session_id in self._pending_observations:
+                if session_id != current_session_id:
+                    del self._pending_observations[session_id]
+                    break
+            else:
+                break
 
     def _start(self, session_id: str, event: Any, room_id: str) -> None:
         task = asyncio.create_task(self._recover(session_id, event, room_id))

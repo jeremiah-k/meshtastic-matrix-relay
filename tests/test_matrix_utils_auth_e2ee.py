@@ -709,6 +709,87 @@ async def test_missing_session_recovery_logs_stay_sanitized(caplog):
     assert any("remain outstanding" in record.message for record in caplog.records)
 
 
+async def test_missing_session_recovery_drops_observations_once_resolved():
+    """A resolved SDK-pending session stops accumulating observation state.
+
+    Observations exist only while the SDK registry lists the session as
+    pending; once it resolves, the next pending observation prunes the
+    stale entry so a long process cannot accumulate per-session state.
+    The dedup no-op contract is unchanged: nothing is ever resent while
+    the SDK still holds the request.
+    """
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {"session-resolved": object()}
+    transmitted: list[str] = []
+
+    async def request_room_key(event, tx_id=None):
+        transmitted.append(event.session_id)
+        return None
+
+    client.request_room_key = request_room_key
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    for _ in range(3):
+        recovery.request(_make_session_event("session-resolved"), "!room:example.org")
+    await _pump_loops()
+    assert transmitted == []  # a pending SDK request is never replayed
+    assert recovery._pending_observations == {"session-resolved": 3}
+
+    # The SDK resolves its request; observing a fresh pending session
+    # prunes the resolved one.
+    client.outgoing_key_requests = {"session-fresh": object()}
+    recovery.request(_make_session_event("session-fresh"), "!room:example.org")
+    await _pump_loops()
+    assert recovery._pending_observations == {"session-fresh": 1}
+    assert transmitted == []
+    await recovery.drain()
+
+
+async def test_missing_session_recovery_bounds_pending_observations():
+    """Observation history stays bounded even when the SDK registry keeps growing.
+
+    Every distinct SDK-pending session would otherwise leave one entry for
+    the process lifetime. Eviction keeps the history at the scheduler's
+    bound while never resending a request for a session the SDK still
+    lists as pending.
+    """
+    from mmrelay.matrix.key_recovery import (
+        _PENDING_OBSERVATIONS_LIMIT,
+        MissingSessionRecovery,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    transmitted: list[str] = []
+
+    async def request_room_key(event, tx_id=None):
+        transmitted.append(event.session_id)
+        return None
+
+    client.request_room_key = request_room_key
+    sessions = {f"session-{n:02d}": object() for n in range(64)}
+    client.outgoing_key_requests = sessions
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    for session_id in sessions:
+        recovery.request(_make_session_event(session_id), "!room:example.org")
+    await _pump_loops()
+    assert transmitted == []
+    assert len(recovery._pending_observations) == _PENDING_OBSERVATIONS_LIMIT
+    # The most recent sessions keep their observations; the oldest were
+    # evicted in arrival order.
+    assert "session-63" in recovery._pending_observations
+    assert "session-00" not in recovery._pending_observations
+    await recovery.drain()
+
+
 async def test_missing_session_recovery_drain_cancels_and_stops_admission():
     """Drain cancels in-flight work, drops queued work, and blocks new admissions."""
     from mmrelay.matrix.key_recovery import MissingSessionRecovery
