@@ -931,7 +931,10 @@ def test_main_shutdown_close_timeout_releases_store_with_key_request_in_flight(
     mock_matrix_client.device_id = "DEVICE123"
     mock_matrix_client.outgoing_key_requests = {}
 
+    request_started = asyncio.Event()
+
     async def slow_request(event, tx_id=None):
+        request_started.set()
         try:
             await asyncio.sleep(3600)
         finally:
@@ -939,7 +942,10 @@ def test_main_shutdown_close_timeout_releases_store_with_key_request_in_flight(
 
     mock_matrix_client.request_room_key = slow_request
 
+    close_started = asyncio.Event()
+
     async def hanging_provider_close():
+        close_started.set()
         await asyncio.sleep(3600)
 
     mock_matrix_client.close = hanging_provider_close
@@ -956,8 +962,10 @@ def test_main_shutdown_close_timeout_releases_store_with_key_request_in_flight(
         event.event_id = "$event-shutdown"
         event.session_id = "session-shutdown"
         recovery.request(event, "!room:example.org")
-        await asyncio.sleep(0)
-        await asyncio.sleep(0)
+        # Bounded readiness: prove the recovery task really entered the
+        # request before shutdown runs, so a scheduler that never starts it
+        # fails here instead of passing without exercising the drain race.
+        await asyncio.wait_for(request_started.wait(), timeout=5)
         return mock_matrix_client
 
     mock_connect_matrix.side_effect = connect_with_in_flight_request
@@ -983,6 +991,10 @@ def test_main_shutdown_close_timeout_releases_store_with_key_request_in_flight(
             _reset_all_mmrelay_globals()
 
     assert database.closed
+    # The close timeout fired during the recovery drain, before the
+    # provider close ran: the in-flight key request, not the provider,
+    # held the cleanup past its budget.
+    assert not close_started.is_set()
     timeout_lines = [
         call
         for call in matrix_logger.error.call_args_list
