@@ -505,6 +505,180 @@ async def test_missing_session_recovery_room_key_request_error_status_split():
     assert not _other_tasks()
 
 
+async def test_success_typed_response_with_hard_5xx_is_not_success():
+    """A success-typed response carrying HTTP 5xx evidence is a transient failure.
+
+    Against the pinned SDK a 503 with an unparseable body comes back as a
+    RoomKeyRequestResponse and the session is recorded as pending, so the
+    type alone is not success evidence: the attempt must retry instead of
+    reporting a success that never happened.
+    """
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts: list[str] = []
+
+    async def lying_then_success(event, tx_id=None):
+        attempts.append(tx_id)
+        if len(attempts) == 1:
+            response = RoomKeyRequestResponse(
+                tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+            )
+            response.http_status = 503
+            response.transport_response = SimpleNamespace(status=503)
+            return response
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+
+    client.request_room_key = lying_then_success
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        recovery.request(_make_session_event("session-lying"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+        # Only the second attempt's success was reported.
+        assert logger.info.call_count == 1
+        assert logger.error.call_count == 0
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_uses_http_evidence_for_request_errors():
+    """HTTP evidence classifies request errors; errcode is only the fallback."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestError,
+        RoomKeyRequestResponse,
+    )
+
+    def make_client(status_code: object, **evidence: object) -> MagicMock:
+        client = MagicMock()
+        client.user_id = "@bot:matrix.org"
+        client.device_id = "DEVICE123"
+        client.outgoing_key_requests = {}
+        attempts: list[str] = []
+
+        async def respond(event, tx_id=None):
+            attempts.append(tx_id)
+            if len(attempts) == 1:
+                error = RoomKeyRequestError("server said no", status_code)
+                http = evidence.pop("http_status", None)
+                if http is not None:
+                    error.http_status = http
+                transport_status = evidence.pop("transport_status", None)
+                if transport_status is not None:
+                    error.transport_response = SimpleNamespace(status=transport_status)
+                return error
+            return RoomKeyRequestResponse(
+                tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+            )
+
+        client.request_room_key = respond
+        return client, attempts
+
+    # A 503 carrying M_UNKNOWN is transient even though the errcode is not.
+    client, attempts = make_client("M_UNKNOWN", http_status=503)
+    recovery = MissingSessionRecovery(client, MagicMock())
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        recovery.request(_make_session_event("session-503"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+    await recovery.drain()
+    assert len(attempts) == 2
+
+    # No errcode at all: the 5xx alone decides.
+    client, attempts = make_client(None, http_status=502)
+    recovery = MissingSessionRecovery(client, MagicMock())
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        recovery.request(_make_session_event("session-502"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+    await recovery.drain()
+    assert len(attempts) == 2
+
+    # HTTP 403 M_FORBIDDEN stays terminal.
+    client, attempts = make_client("M_FORBIDDEN", http_status=403)
+    recovery = MissingSessionRecovery(client, MagicMock())
+    recovery.request(_make_session_event("session-403"), "!room:example.org")
+    await _await_condition(lambda: len(attempts) == 1)
+    await _pump_loops()
+    assert len(attempts) == 1
+    await recovery.drain()
+
+    # Conflicting HTTP evidence is not transient evidence: fail closed.
+    client, attempts = make_client("M_UNKNOWN", http_status=503, transport_status=403)
+    recovery = MissingSessionRecovery(client, MagicMock())
+    recovery.request(_make_session_event("session-conflict"), "!room:example.org")
+    await _await_condition(lambda: len(attempts) == 1)
+    await _pump_loops()
+    assert len(attempts) == 1
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_terminal_key_request_error_logs_validated_errcode(caplog):
+    """A hostile errcode cannot forge log lines in either request-error branch."""
+    import logging
+
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestError,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts: list[str] = []
+
+    async def hostile_then_success(event, tx_id=None):
+        attempts.append(tx_id)
+        if len(attempts) == 1:
+            # A malformed errcode rides in with the first response; the
+            # second response carries clean HTTP 5xx evidence so the
+            # transient branch's log values are exercised too.
+            error = RoomKeyRequestError("M_FORBIDDEN\nforged log line", None)
+            error.http_status = 503
+            error.transport_response = SimpleNamespace(status=503)
+            return error
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+
+    client.request_room_key = hostile_then_success
+    logger = logging.getLogger("mmrelay.matrix.key_recovery.errcode-check")
+    logger.propagate = True
+    recovery = MissingSessionRecovery(client, logger)
+
+    with (
+        caplog.at_level(
+            logging.DEBUG, logger="mmrelay.matrix.key_recovery.errcode-check"
+        ),
+        patch("asyncio.sleep", new_callable=AsyncMock),
+    ):
+        recovery.request(_make_session_event("session-hostile"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+    await recovery.drain()
+
+    assert "forged log line" not in caplog.text
+    assert not any("M_FORBIDDEN\n" in record.message for record in caplog.records)
+    # The first attempt logged the malformed errcode as absent (None) and
+    # still classified the response from its HTTP 5xx evidence.
+    assert any("errcode None" in record.message for record in caplog.records)
+    assert any("retrying" in record.message for record in caplog.records)
+
+
 async def test_missing_session_recovery_backoff_caps_at_max_delay(
     monkeypatch: pytest.MonkeyPatch,
 ):

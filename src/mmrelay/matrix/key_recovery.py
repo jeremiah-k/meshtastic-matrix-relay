@@ -39,6 +39,7 @@ from mmrelay.constants.config import (
     E2EE_KEY_REQUEST_BASE_DELAY,
     E2EE_KEY_REQUEST_MAX_DELAY,
 )
+from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 
 
 # Stub roots so the scheduler's except clauses classify exceptions the way
@@ -116,6 +117,43 @@ RECOVERY_TRANSIENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
 # Request errors are terminal unless the status explicitly reports a
 # transient server-side condition; unknown or hostile bodies fail closed.
 _TRANSIENT_REQUEST_ERROR_STATUSES = frozenset({"M_LIMIT_EXCEEDED", "M_UNAVAILABLE"})
+
+
+def _transient_http_failure(response: object) -> bool:
+    """Return whether hard HTTP 429/5xx evidence marks this response as failed.
+
+    Consulted before trusting any response type: against the pinned SDK, a
+    503 with an unparseable body comes back as a success-typed response and
+    the session is recorded as pending in the SDK's registry, so the type
+    alone is not success evidence. Only a consistent hard status counts;
+    conflicting evidence is not failure evidence.
+    """
+    status = http_status(response)
+    return status is not None and (status == 429 or 500 <= status < 600)
+
+
+def _request_error_is_transient(response: object) -> bool:
+    """Classify a ``RoomKeyRequestError`` from HTTP evidence first.
+
+    The SDK reports the Matrix errcode in ``status_code`` and the HTTP
+    status separately, so the errcode alone misreads a 503 carrying
+    ``M_UNKNOWN`` (or carrying no errcode at all) as terminal after one
+    attempt. Consistent HTTP 429 and 5xx evidence is transient; every
+    other HTTP status — 403 ``M_FORBIDDEN`` included — is terminal.
+    Without usable HTTP evidence the well-formed errcode decides as
+    before; conflicting HTTP evidence is not transient evidence and fails
+    closed.
+    """
+    if _transient_http_failure(response):
+        return True
+    if http_status(response) is not None:
+        # Hard HTTP evidence present and not transient: terminal, whatever
+        # the errcode claims.
+        return False
+    if http_status_conflict(response):
+        return False
+    return matrix_errcode(response) in _TRANSIENT_REQUEST_ERROR_STATUSES
+
 
 # The SDK raises this exact message when a session already has an outstanding
 # key request (async_client.request_room_key); it is only treated as a benign
@@ -454,7 +492,9 @@ class MissingSessionRecovery:
                     )
                     return
                 else:
-                    if isinstance(response, RoomKeyRequestResponse):
+                    if isinstance(
+                        response, RoomKeyRequestResponse
+                    ) and not _transient_http_failure(response):
                         self._logger.info(
                             "Requested keys for failed decryption of event %s "
                             "(attempt %d/%d)",
@@ -463,31 +503,42 @@ class MissingSessionRecovery:
                             self._max_attempts,
                         )
                         return
-                    if isinstance(response, RoomKeyRequestError):
-                        status = getattr(response, "status_code", None)
-                        if status in _TRANSIENT_REQUEST_ERROR_STATUSES:
+                    # An error response, or a success-typed response whose
+                    # hard HTTP status says the server actually failed (a
+                    # 503 with an unparseable body arrives success-typed and
+                    # the SDK records the session as pending): classify from
+                    # the evidence, retry transient failures, and stop on
+                    # terminal ones.
+                    if isinstance(
+                        response, RoomKeyRequestError
+                    ) or _transient_http_failure(response):
+                        if _request_error_is_transient(response):
                             if is_last_attempt:
                                 self._logger.error(
                                     "Key request for event %s failed after %d "
-                                    "attempts (last status %s)",
+                                    "attempts (last errcode %s, http %s)",
                                     event.event_id,
                                     self._max_attempts,
-                                    status,
+                                    matrix_errcode(response),
+                                    http_status(response),
                                 )
                                 return
                             self._logger.warning(
                                 "Key request attempt %d for event %s was "
-                                "limited or deferred (status %s); retrying",
+                                "limited or deferred (errcode %s, http %s); "
+                                "retrying",
                                 attempt + 1,
                                 event.event_id,
-                                status,
+                                matrix_errcode(response),
+                                http_status(response),
                             )
                         else:
                             self._logger.error(
                                 "Key request for event %s stopped with terminal "
-                                "status %s",
+                                "errcode %s (http %s)",
                                 event.event_id,
-                                status,
+                                matrix_errcode(response),
+                                http_status(response),
                             )
                             return
                     else:
