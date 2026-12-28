@@ -18,8 +18,13 @@ async def close_matrix_client(
     """Drain the provider close, then release the client's crypto store.
 
     Before closing, the key recovery scheduler bound to this client stops
-    admitting new key requests and cancels and drains its work, so no key
-    request outlives the client. The SDK's ``AsyncClient.close()`` closes the
+    admitting new key requests and cancels and drains its work with a
+    bounded wait, so a key request parked inside the SDK transport's OAuth
+    rotation cannot hold this cleanup past its deadline; that cancelled
+    task keeps finishing the shielded rotation after the drain — rotation
+    persistence writes through the OAuth credential store, never this
+    database — and then exits on its own. The SDK's ``AsyncClient.close()``
+    closes the
     HTTP session only; the ordinary store database (a peewee ``SqliteDatabase``
     holding the device identity, keys, trust and sync cursor) is closed in a
     ``finally`` so it releases even when the provider close fails, without

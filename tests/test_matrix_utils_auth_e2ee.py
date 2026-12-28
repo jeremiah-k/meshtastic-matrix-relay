@@ -1090,6 +1090,98 @@ async def test_missing_session_recovery_drain_cancels_and_stops_admission():
     assert not _other_tasks()
 
 
+async def test_drain_bounds_wait_for_shielded_rotation(monkeypatch):
+    """Drain returns while a task is still parked in a shielded rotation.
+
+    The OAuth transport finishes a token rotation through cancellation
+    (finish_task shields it), so a cancelled recovery task cannot die
+    until the rotation completes. The drain must stop waiting at its
+    bound and leave the rotation to finish afterwards.
+    """
+    from mmrelay.matrix import key_recovery
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+    from mmrelay.matrix.oauth_async import finish_task
+
+    monkeypatch.setattr(key_recovery, "_DRAIN_WAIT_TIMEOUT", 0.05)
+    rotation_done = asyncio.Event()
+    entered_rotation = asyncio.Event()
+
+    async def request_with_rotation(event, tx_id=None):
+        entered_rotation.set()
+
+        async def rotation() -> None:
+            await _real_sleep(0.5)
+            rotation_done.set()
+
+        await finish_task(asyncio.create_task(rotation()))
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    client.request_room_key = request_with_rotation
+    recovery = MissingSessionRecovery(client, MagicMock())
+
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+    # The task must reach its shielded rotation before the drain: a cancel
+    # delivered before the task's first step kills it without any work.
+    await _await_condition(entered_rotation.is_set)
+    await _pump_loops()
+
+    await asyncio.wait_for(recovery.drain(), timeout=2.0)
+    assert not rotation_done.is_set()  # the rotation was still in flight
+
+    # The cancelled task finishes its shielded rotation afterwards, then exits.
+    await _await_condition(lambda: rotation_done.is_set(), timeout=2.0)
+    await _pump_loops()
+    assert not _other_tasks()
+
+
+async def test_drain_cancellation_is_not_hostage_to_shielded_rotation(monkeypatch):
+    """Cancelling the drain propagates at once instead of waiting for the rotation."""
+    from mmrelay.matrix import key_recovery
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+    from mmrelay.matrix.oauth_async import finish_task
+
+    monkeypatch.setattr(key_recovery, "_DRAIN_WAIT_TIMEOUT", 30.0)
+    rotation_done = asyncio.Event()
+    entered_rotation = asyncio.Event()
+
+    async def request_with_rotation(event, tx_id=None):
+        entered_rotation.set()
+
+        async def rotation() -> None:
+            await _real_sleep(1.0)
+            rotation_done.set()
+
+        await finish_task(asyncio.create_task(rotation()))
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    client.request_room_key = request_with_rotation
+    recovery = MissingSessionRecovery(client, MagicMock())
+
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+    await _await_condition(entered_rotation.is_set)
+    await _pump_loops()
+
+    drain_task = asyncio.create_task(recovery.drain())
+    await _pump_loops()
+    drain_task.cancel()
+    results = await _real_wait_for(
+        asyncio.gather(drain_task, return_exceptions=True), timeout=0.5
+    )
+    assert isinstance(results[0], asyncio.CancelledError)
+    assert not rotation_done.is_set()
+
+    # Let the still-running shielded rotation finish and the task exit.
+    await _await_condition(lambda: rotation_done.is_set(), timeout=3.0)
+    await _pump_loops()
+    assert not _other_tasks()
+
+
 async def test_connect_matrix_e2ee_windows_disables(monkeypatch):
     """E2EE should be disabled on Windows platforms."""
     mock_client = MagicMock()

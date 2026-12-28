@@ -170,6 +170,14 @@ _RATE_LIMIT_SECONDS = 300.0
 # practice; the cap only backstops a pathological registry.
 _PENDING_OBSERVATIONS_LIMIT = 32
 
+# Drain waits at most this long for cancelled recoveries to unwind. A task
+# parked inside the SDK transport's OAuth token rotation is shielded from
+# cancellation there and cannot die until the rotation completes; waiting
+# unbounded would hold the client close — and with it the crypto store
+# release — hostage to that rotation. The bound leaves the cancelled task
+# free to finish that protected work after the wait and exit on its own.
+_DRAIN_WAIT_TIMEOUT = 5.0
+
 __all__ = [
     "LocalProtocolError",
     "MissingSessionRecovery",
@@ -311,8 +319,14 @@ class MissingSessionRecovery:
     async def drain(self) -> None:
         """Stop admission, cancel in-flight recoveries, and wait for them to finish.
 
-        Queued sessions are dropped unstarted. Idempotent: a second drain of
-        an already-drained scheduler is a no-op.
+        Queued room-session pairs are dropped unstarted. The wait is
+        bounded: a task parked inside the SDK transport's OAuth token
+        rotation is shielded from cancellation there and cannot finish
+        until the rotation does, so waiting unbounded would hold the client
+        close — and with it the crypto store release — past its deadline.
+        Such a cancelled task keeps finishing that protected work after the
+        wait gives up on it, then exits on its own. Idempotent: a second
+        drain of an already-drained scheduler is a no-op.
         """
         self._admitting = False
         tasks = list(self._active.values())
@@ -322,7 +336,12 @@ class MissingSessionRecovery:
         for task in tasks:
             task.cancel()
         if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
+            done, _pending = await asyncio.wait(tasks, timeout=_DRAIN_WAIT_TIMEOUT)
+            for task in done:
+                if not task.cancelled():
+                    # Retrieve the outcome gather() would have swallowed, so
+                    # a failed task cannot surface as a late warning.
+                    task.exception()
 
     def _sdk_pending_requests(self) -> dict[str, Any]:
         """Return the SDK's outstanding key-request registry, or an empty one."""
