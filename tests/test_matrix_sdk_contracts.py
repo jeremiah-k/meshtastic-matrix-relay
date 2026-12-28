@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import subprocess  # nosec B404 - test helper runs a fixed interpreter argv
@@ -12,6 +13,11 @@ from pathlib import Path
 import pytest
 
 pytestmark = pytest.mark.integration
+
+# The ordinary nio store acquires its lifetime lease with an unconditional
+# ``fcntl`` import, so every subprocess below that opens an encrypted store
+# fails before its assertions on platforms without fcntl (Windows).
+_HAS_FCNTL = importlib.util.find_spec("fcntl") is not None
 
 
 def run_sdk(source: str, path: Path, executable: str = sys.executable) -> str:
@@ -1417,6 +1423,10 @@ _CLOSE_HELPER_CANCELLED_DURING_DRAIN = """
 """
 
 
+@pytest.mark.skipif(
+    not _HAS_FCNTL,
+    reason="nio's ordinary-store lease requires fcntl; the leased store cannot open without it",
+)
 def test_close_matrix_client_releases_store_and_lease(tmp_path: Path) -> None:
     """Client cleanup releases the ordinary crypto store database and lease.
 
