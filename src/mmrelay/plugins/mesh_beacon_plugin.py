@@ -697,10 +697,22 @@ class Plugin(BasePlugin):
                         if room_id not in record.dismissed_rooms
                         and (repeats or room_id not in record.announced_rooms)
                     }
-                    for room_id in list(record.pending_announcements):
-                        if repeats or room_id not in active_rooms:
-                            del record.pending_announcements[room_id]
-                    if not repeats:
+                    # A pending id survives any room that stays mapped: the
+                    # record's source channel follows the arriving packet, so
+                    # the current packet's active rooms are not the mapping.
+                    # Only repeats, an announced or dismissed room, or a
+                    # config mapping that is gone retire an id; everything
+                    # else is reused so the homeserver keeps deduplicating.
+                    if repeats:
+                        record.pending_announcements.clear()
+                    else:
+                        for room_id in list(record.pending_announcements):
+                            if (
+                                room_id in record.dismissed_rooms
+                                or room_id in record.announced_rooms
+                                or self._room_channel(room_id) is None
+                            ):
+                                del record.pending_announcements[room_id]
                         for room_id in active_rooms:
                             record.pending_announcements.setdefault(
                                 room_id, _new_announcement_tx_id()

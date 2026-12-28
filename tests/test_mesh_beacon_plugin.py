@@ -899,6 +899,54 @@ async def test_pending_rooms_are_pruned_when_mapping_changes(
 
 
 @pytest.mark.asyncio
+async def test_channel_flip_keeps_the_pending_announcement_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transport-channel flip must not retire still-mapped pending ids.
+
+    The record identity ignores the transport channel, so one beacon
+    arriving on another channel changes the record's source channel. The
+    pending id survives rooms that stay mapped, and the mapped channel
+    reuses it instead of minting a fresh id the homeserver would not
+    deduplicate.
+    """
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    beacon = _FakeBeacon()
+
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=0), None, "Alice", None
+    )
+    record = plugin._received_beacons[0]
+    first_tx = record.pending_announcements["!mesh:example"]
+
+    # The same beacon arrives flipped onto an unmapped transport channel.
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=1), None, "Alice", None
+    )
+    assert record.source_channel == 1
+    assert record.pending_announcements == {"!mesh:example": first_tx}
+
+    # Back on the mapped channel, the same id is reused, not reminted: the
+    # unconfirmed announcement retries the id the homeserver already saw.
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=0), None, "Alice", None
+    )
+    assert plugin.send_matrix_message.await_count == 2
+    assert all(
+        call.kwargs["transaction_id"] == first_tx
+        for call in plugin.send_matrix_message.call_args_list
+    )
+
+
+@pytest.mark.asyncio
 async def test_tx_id_is_opaque_and_logs_omit_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
