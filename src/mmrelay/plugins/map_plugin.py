@@ -677,9 +677,7 @@ class Plugin(BasePlugin):
                     "Cannot generate map: Meshtastic client unavailable.",
                     formatted=False,
                 )
-                await self.send_matrix_reaction(
-                    room.room_id, event.event_id, "❌"
-                )
+                await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
                 return True
 
             locations = []
@@ -703,14 +701,24 @@ class Plugin(BasePlugin):
                     )
 
             if not locations:
-                await self.send_matrix_message(
+                from mmrelay.matrix.outbound import accepted_event_id
+
+                notice_response = await self.send_matrix_message(
                     room.room_id,
                     "Cannot generate map: No nodes with location data found.",
                     formatted=False,
                 )
-                await self.send_matrix_reaction(
-                    room.room_id, event.event_id, "❌"
-                )
+                if notice_response is not None and not accepted_event_id(
+                    notice_response, room.room_id
+                ):
+                    # Best effort exactly once: report the unconfirmed notice
+                    # and never retry or claim delivery.
+                    self.logger.warning(
+                        "Map fallback notice for room %s was not confirmed "
+                        "by the response; not retrying",
+                        room.room_id,
+                    )
+                await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
                 return True
 
             pillow_image = await asyncio.to_thread(
@@ -730,6 +738,7 @@ class Plugin(BasePlugin):
                 self.logger.exception("Failed to send map image")
                 from mmrelay.matrix.outbound import (
                     OutboundPolicyError,
+                    accepted_event_id,
                     confirmed_room_encryption,
                 )
 
@@ -742,7 +751,7 @@ class Plugin(BasePlugin):
                         exc.reason,
                     )
                     return True
-                await matrix_client.room_send(
+                notice_response = await matrix_client.room_send(
                     room_id=room.room_id,
                     message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
                     content={
@@ -750,17 +759,17 @@ class Plugin(BasePlugin):
                         "body": "Failed to generate map: Image upload failed.",
                     },
                 )
-                await self.send_matrix_reaction(
-                    room.room_id, event.event_id, "❌"
-                )
+                if not accepted_event_id(notice_response, room.room_id):
+                    self.logger.warning(
+                        "Map failure notice for room %s was not confirmed "
+                        "by the response; not retrying",
+                        room.room_id,
+                    )
+                await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
                 return True
-            await self.send_matrix_reaction(
-                room.room_id, event.event_id, "✅"
-            )
+            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
             return True
         except Exception:
             self.logger.exception("Error handling map command")
-            await self.send_matrix_reaction(
-                room.room_id, event.event_id, "❌"
-            )
+            await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
             return True
