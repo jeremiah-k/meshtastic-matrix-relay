@@ -149,8 +149,9 @@ mmrelay auth logout
 ```
 
 Use `--yes` only when confirmation is intentionally unnecessary. Stop the relay
-first. OAuth logout revokes the refresh token and removes credentials after the
-server accepts revocation. Failed revocation retains credentials.
+first. OAuth logout revokes the refresh token and removes credentials only
+after the server confirms revocation. Failed or unconfirmed revocation retains
+credentials.
 
 Encryption keys are retained: revoking a session is not an encryption identity
 reset. Account settings provide a separate way to revoke an orphaned session if
@@ -161,9 +162,13 @@ It uses the saved access token without requiring a password. An explicit
 `--password` requests optional password verification; a bare flag prompts
 securely.
 
-Both logout paths retain credentials when server revocation fails or times out.
-Password logout removes a credential whose server reports `M_UNKNOWN_TOKEN`
-because that session is already invalid. Logout affects the saved relay
+Both logout paths act only on confirmed server evidence. MMRelay removes saved
+credentials when the server returns a typed successful logout response (HTTP
+2xx), or — because that session is already invalid — a typed logout error
+reporting HTTP 401 with `M_UNKNOWN_TOKEN`, no soft-logout flag, and consistent
+HTTP and Matrix status evidence. Server failures (5xx), timeouts, soft logout,
+and missing or contradictory status evidence retain the credentials for retry;
+an unconfirmed logout never deletes local data. Logout affects the saved relay
 session, not every session on the account. A later login creates a device and
 reuses retained account signing keys; retaining keys does not keep the revoked
 session authenticated.
