@@ -989,10 +989,14 @@ _REQUEST_ROOM_KEY_TRANSPORT_RETRY = """
             )
             assert recovery is not None
             recovery.request(megolm_event("session-u", "$transport-u"), ROOM_ID)
-            for _ in range(500):
+            for _ in range(20000):
                 if "session-u" in client.outgoing_key_requests:
                     break
-                await asyncio.sleep(0.01)
+                # Loop-yield poll: the retry backoff delays are patched
+                # above, so readiness never waits on the wall clock.
+                await asyncio.sleep(0)
+            else:
+                raise AssertionError("session-u never became SDK-pending")
             evidence = {
                 "raised": type(raised).__name__,
                 "recorded_after_error": recorded_after_error,
@@ -1369,16 +1373,20 @@ _CLOSE_HELPER_CANCELLED_DURING_DRAIN = """
         assert lease_holds(store_dir)
 
         unwind_started = asyncio.Event()
+        request_entered = asyncio.Event()
+        release_hold = asyncio.Event()
         provider_close_calls = []
 
         async def slow_request(event, tx_id=None):
-            # Announce the moment cancellation starts to unwind, then resist
-            # for a long time like a real HTTP call releasing its response.
+            # Announce entry, then after cancellation resist like a real
+            # HTTP call releasing its response: the hold waits on an event
+            # nothing ever sets, so no wall clock runs anywhere.
+            request_entered.set()
             try:
                 await asyncio.sleep(3600)
             finally:
                 unwind_started.set()
-                await asyncio.shield(asyncio.sleep(5))
+                await asyncio.shield(release_hold.wait())
 
         client.request_room_key = slow_request
 
@@ -1394,7 +1402,9 @@ _CLOSE_HELPER_CANCELLED_DURING_DRAIN = """
             SimpleNamespace(event_id="$cancel-drain", session_id="cancel-drain"),
             "!sdk:example.com",
         )
-        await asyncio.sleep(0.05)
+        # Bounded readiness instead of a wall-clock startup sleep: the
+        # request fake announces its own entry.
+        await asyncio.wait_for(request_entered.wait(), timeout=5)
 
         cleanup = asyncio.create_task(close_matrix_client(client))
         # Cancel only once the request fake has begun unwinding: the cleanup
