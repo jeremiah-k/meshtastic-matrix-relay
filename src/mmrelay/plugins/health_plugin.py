@@ -167,10 +167,15 @@ class Plugin(BasePlugin):
 
         try:
             response = await asyncio.to_thread(self.generate_response)
-            await self.send_matrix_message(room.room_id, response, formatted=False)
+            send_result = await self.send_matrix_message(
+                room.room_id, response, formatted=False
+            )
         except Exception:
             self.logger.exception("Error handling health command")
             await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
             return True
-        await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
+        from mmrelay.matrix.outbound import accepted_event_id
+
+        if accepted_event_id(send_result, room.room_id) is not None:
+            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
         return True

@@ -17,6 +17,7 @@ import copy
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -25,6 +26,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from meshtastic import BROADCAST_NUM
+from nio import RoomSendError, RoomSendResponse
 
 from mmrelay.constants.messages import PORTNUM_TEXT_MESSAGE_APP
 from mmrelay.constants.plugins import WEATHER_UNITS_IMPERIAL, WEATHER_UNITS_METRIC
@@ -35,6 +37,16 @@ from tests.constants import (
     TEST_MESHTASTIC_ID,
     TEST_NODE_NUM,
 )
+
+
+def _send_response(room_id: str, status: int = 200) -> RoomSendResponse:
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def _accepted_send(room_id: str, *_args: object, **_kwargs: object) -> RoomSendResponse:
+    return _send_response(room_id)
 
 
 def _normalize_emoji(s: str) -> str:
@@ -1643,7 +1655,7 @@ class TestWeatherPlugin(unittest.IsolatedAsyncioTestCase):
     async def test_handle_room_message_replies_to_event(self):
         """handle_room_message should send a reaction and not use reply_to_event_id."""
         self.plugin.get_require_bot_mention = MagicMock(return_value=True)
-        self.plugin.send_matrix_message = AsyncMock()
+        self.plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
         self.plugin.send_matrix_reaction = AsyncMock()
         self.plugin.generate_forecast = MagicMock(return_value="Sunny 25°C")
 
@@ -1680,6 +1692,42 @@ class TestWeatherPlugin(unittest.IsolatedAsyncioTestCase):
         )
         call_kwargs = self.plugin.send_matrix_message.call_args.kwargs
         self.assertIsNone(call_kwargs.get("reply_to_event_id"))
+
+    async def test_handle_room_message_unaccepted_reply_is_consumed_without_success(
+        self,
+    ):
+        self.plugin.matches = MagicMock(return_value=True)
+        self.plugin.get_matching_matrix_command_with_args = MagicMock(
+            return_value=("weather", "")
+        )
+        self.plugin.get_require_bot_mention = MagicMock(return_value=False)
+        self.plugin.send_matrix_reaction = AsyncMock()
+        self.plugin.generate_forecast = MagicMock(return_value="Sunny 25°C")
+        self.plugin.generate_marine_forecast = MagicMock(return_value=None)
+        mock_client = MagicMock()
+        mock_client.nodes = {
+            "n1": {"position": {"latitude": 10.0, "longitude": 20.0}},
+        }
+        mock_event = MagicMock()
+        mock_event.body = "!weather"
+        mock_event.source = {"content": {"formatted_body": ""}}
+
+        with patch(
+            "mmrelay.meshtastic_utils.connect_meshtastic", return_value=mock_client
+        ):
+            for response in (
+                None,
+                RoomSendError(message="denied", status_code="M_FORBIDDEN"),
+                _send_response("!r", status=503),
+                _send_response("!other", status=200),
+            ):
+                self.plugin.send_matrix_message = AsyncMock(return_value=response)
+                self.plugin.send_matrix_reaction = AsyncMock()
+                result = await self.plugin.handle_room_message(
+                    MagicMock(room_id="!r"), mock_event, "!weather"
+                )
+                self.assertTrue(result)
+                self.plugin.send_matrix_reaction.assert_not_called()
 
     async def test_handle_room_message_no_parsed_command_returns_false(self):
         """Should return False when command/args parsing yields no match."""

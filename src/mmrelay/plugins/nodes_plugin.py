@@ -810,12 +810,15 @@ class Plugin(BasePlugin):
         _parsed_command, args = parsed
 
         if args.strip().lower() in ("help", "--help"):
-            await self.send_matrix_message(
+            send_result = await self.send_matrix_message(
                 room_id=room.room_id,
                 message=USAGE_TEXT,
                 formatted=False,
             )
-            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
+            from mmrelay.matrix.outbound import accepted_event_id
+
+            if accepted_event_id(send_result, room.room_id) is not None:
+                await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
             return True
 
         try:
@@ -831,7 +834,7 @@ class Plugin(BasePlugin):
 
         try:
             response = await asyncio.to_thread(self.generate_response, query)
-            await self.send_matrix_message(
+            send_result = await self.send_matrix_message(
                 room_id=room.room_id,
                 message=response,
                 formatted=False,
@@ -840,5 +843,8 @@ class Plugin(BasePlugin):
             self.logger.exception("Error handling nodes command")
             await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
             return True
-        await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
+        from mmrelay.matrix.outbound import accepted_event_id
+
+        if accepted_event_id(send_result, room.room_id) is not None:
+            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
         return True

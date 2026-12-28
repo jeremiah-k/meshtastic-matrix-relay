@@ -15,6 +15,7 @@ import os
 import sys
 import unittest
 from datetime import datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -22,6 +23,8 @@ import pytest
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from nio import RoomSendError, RoomSendResponse
 
 from mmrelay.constants.formats import DATE_FORMAT_LONG
 from mmrelay.plugins.nodes_plugin import (
@@ -37,6 +40,16 @@ from mmrelay.plugins.nodes_plugin import (
     get_relative_time,
     parse_nodes_args,
 )
+
+
+def _send_response(room_id: str, status: int = 200) -> RoomSendResponse:
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def _accepted_send(room_id: str, *_args: object, **_kwargs: object) -> RoomSendResponse:
+    return _send_response(room_id)
 
 
 class TestGetRelativeTime(unittest.TestCase):
@@ -178,7 +191,7 @@ class TestNodesPlugin(unittest.TestCase):
         self.plugin.logger = MagicMock()
 
         # Mock Matrix client methods
-        self.plugin.send_matrix_message = AsyncMock()
+        self.plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
         self.plugin.send_matrix_reaction = AsyncMock()
 
         # Mock meshtastic client with sample node data
@@ -508,6 +521,36 @@ class TestNodesPlugin(unittest.TestCase):
         asyncio.run(run_test())
 
     @patch("mmrelay.meshtastic_utils.connect_meshtastic")
+    def test_handle_room_message_unaccepted_reply_is_consumed_without_success(
+        self, mock_connect
+    ):
+        mock_connect.return_value = self.mock_meshtastic_client
+        room = MagicMock()
+        room.room_id = "!test:matrix.org"
+        event = MagicMock()
+
+        async def run_test() -> None:
+            for arguments in ("", "help"):
+                self.plugin.get_matching_matrix_command_with_args = MagicMock(
+                    return_value=("nodes", arguments)
+                )
+                for response in (
+                    None,
+                    RoomSendError(message="denied", status_code="M_FORBIDDEN"),
+                    _send_response(room.room_id, status=503),
+                    _send_response("!other:matrix.org", status=200),
+                ):
+                    self.plugin.send_matrix_message = AsyncMock(return_value=response)
+                    self.plugin.send_matrix_reaction = AsyncMock()
+                    result = await self.plugin.handle_room_message(
+                        room, event, "!nodes"
+                    )
+                    self.assertTrue(result)
+                    self.plugin.send_matrix_reaction.assert_not_called()
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.meshtastic_utils.connect_meshtastic")
     def test_generate_response_hop_count_zero(self, mock_connect):
         """
         Test that generate_response displays 'direct' for nodes with hopsAway: 0.
@@ -729,7 +772,7 @@ def feature_plugin() -> Plugin:
     """Provide an isolated nodes plugin for feature-focused pytest coverage."""
     plugin = Plugin()
     plugin.logger = MagicMock()
-    plugin.send_matrix_message = AsyncMock()
+    plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
     plugin.send_matrix_reaction = AsyncMock()
     return plugin
 
