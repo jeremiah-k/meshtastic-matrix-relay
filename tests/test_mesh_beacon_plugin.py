@@ -961,6 +961,14 @@ async def test_tx_id_is_opaque_and_logs_omit_payload(
     )
     beacon = _FakeBeacon(message="private message", psk=b"top-secret-psk")
 
+    # Pin the random token source so the sender-key substring check cannot
+    # fail by accident: secrets.token_hex(16) can legitimately produce
+    # "123", and the assertion must stay deterministic.
+    monkeypatch.setattr(
+        "mmrelay.plugins.mesh_beacon_plugin.secrets.token_hex",
+        lambda _n: "9c8b7a6d5e4f0a1b2c3d4e5f6a7b8c9d",
+    )
+
     await plugin.handle_meshtastic_message(_packet(beacon), None, "Alice", None)
 
     tx_id = plugin._received_beacons[0].pending_announcements["!mesh:example"]
