@@ -38,6 +38,7 @@ from mmrelay.constants.formats import MATRIX_SUPPRESS_KEY
 from mmrelay.constants.network import MINIMUM_MESSAGE_DELAY
 from mmrelay.constants.plugins import DEFAULT_PLUGIN_PRIORITY
 from mmrelay.plugins.base_plugin import BasePlugin
+from tests.conftest import reset_matrix_utils_globals_state
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
@@ -97,6 +98,11 @@ class TestBasePlugin(unittest.TestCase):
 
         Resets BasePlugin global warning state, installs a mocked global configuration, patches plugin database helper functions, clears any scheduled jobs, and registers cleanup handlers so patches and schedule state are restored after each test. Also stores a reference to the shared warned-delay values set for use by tests.
         """
+        # The module-level usefixtures mark does not reach this unittest
+        # class (pytest ignores usefixtures on TestCase), so apply the same
+        # matrix_utils reset here explicitly.
+        self.enterContext(reset_matrix_utils_globals_state())
+
         # Reset global warning state for clean test isolation between test cases
         import mmrelay.plugins.base_plugin as base_plugin_module
         from mmrelay.plugins.base_plugin import _warned_delay_values
