@@ -7,6 +7,7 @@ import hashlib
 import html
 import io
 import re
+import secrets
 import threading
 import time
 from collections.abc import Mapping, Sequence
@@ -30,6 +31,7 @@ _LISTEN_FLAG = 1
 _MAX_STORED_BEACONS = 20
 _HISTORY_STORAGE_KEY = "__history__"
 _JOIN_URL_PREFIX = "https://meshtastic.org/e/#"
+_ANNOUNCEMENT_TX_ID_PREFIX = "mmrelay-beacon-"
 _MARKDOWN_INLINE = re.compile(r"([\\`*_\[\]])")
 _MARKDOWN_ORDERED_LIST = re.compile(r"^(\d+)([.)])")
 
@@ -85,6 +87,7 @@ class _BeaconRecord:
     fallback_preset: int | None = None
     announced_rooms: list[str] = field(default_factory=list)
     dismissed_rooms: list[str] = field(default_factory=list)
+    pending_announcements: dict[str, str] = field(default_factory=dict)
 
     @property
     def key(self) -> str:
@@ -118,6 +121,14 @@ class _BeaconRecord:
             dismissed, (str, bytes, bytearray)
         ):
             dismissed = []
+        pending = value.get("pending_announcements", {})
+        if not isinstance(pending, Mapping):
+            pending = {}
+        pending_announcements = {
+            room_id: tx_id
+            for room_id, tx_id in pending.items()
+            if isinstance(room_id, str) and room_id and isinstance(tx_id, str) and tx_id
+        }
         try:
             record = cls(
                 sender_key=str(value["sender_key"]),
@@ -137,6 +148,7 @@ class _BeaconRecord:
                 dismissed_rooms=[
                     room_id for room_id in dismissed if isinstance(room_id, str)
                 ],
+                pending_announcements=pending_announcements,
             )
             beacon = record.beacon()
         except (KeyError, TypeError, ValueError, binascii.Error, DecodeError):
@@ -144,6 +156,11 @@ class _BeaconRecord:
         if not _has_offer(beacon):
             return None
         return record
+
+
+def _new_announcement_tx_id() -> str:
+    """Return an opaque Matrix transaction id for one announcement attempt."""
+    return f"{_ANNOUNCEMENT_TX_ID_PREFIX}{secrets.token_hex(16)}"
 
 
 def _optional_float(value: object) -> float | None:
@@ -555,6 +572,7 @@ class Plugin(BasePlugin):
                 if payload_changed:
                     record.announced_rooms.clear()
                     record.dismissed_rooms.clear()
+                    record.pending_announcements.clear()
                 self._received_beacons.insert(0, self._received_beacons.pop(index))
                 return record, False
 
@@ -574,6 +592,15 @@ class Plugin(BasePlugin):
             del self._received_beacons[_MAX_STORED_BEACONS:]
             return record, True
 
+    def _is_current_offer(self, record: _BeaconRecord, payload_b64: str) -> bool:
+        """Return whether the record still represents the in-flight offer.
+
+        The caller holds ``_history_lock``.
+        """
+        return record.payload_b64 == payload_b64 and any(
+            current is record for current in self._received_beacons
+        )
+
     async def handle_meshtastic_message(
         self,
         packet: dict[str, Any],
@@ -584,8 +611,12 @@ class Plugin(BasePlugin):
         """Capture actionable decoded Mesh Beacon invitations.
 
         A Matrix room is recorded in the beacon's announced rooms only when
-        the announcement send proves an accepted event id; an unconfirmed
-        send is retried on a later beacon from the same node.
+        the announcement send proves an accepted event id. An unconfirmed
+        send stays retryable with the same per-room Matrix transaction id,
+        persisted in the bounded invitation history before dispatch, so the
+        homeserver can deduplicate the retry. Pending ids are cleared when an
+        announcement is accepted, dismissed, cleared, or replaced by a new
+        offer payload.
         """
         _ = formatted_message, meshnet_name
         decoded = packet.get("decoded")
@@ -632,57 +663,116 @@ class Plugin(BasePlugin):
             rssi=_optional_float(packet.get("rxRssi")),
             snr=_optional_float(packet.get("rxSnr")),
         )
-        await self._persist_history()
+        offer_payload = record.payload_b64
 
         announce = self.config.get("announce", True)
-        if not isinstance(announce, bool):
+        announce_is_valid = isinstance(announce, bool)
+        if not announce_is_valid:
             self.logger.error("mesh_beacon.announce must be true or false")
-            return True
-        if not announce:
-            return True
         repeats = self.config.get("announce_repeats", False)
         if not isinstance(repeats, bool):
             self.logger.error("mesh_beacon.announce_repeats must be true or false")
             repeats = False
 
-        rooms = self._announcement_rooms(record.source_channel)
-        if not rooms:
-            self.logger.debug(
-                "Captured Mesh Beacon %s from %s; no Matrix room is mapped "
-                "for announcement",
-                record.record_id,
-                sender,
+        rooms: list[str] = []
+        if announce_is_valid and announce:
+            rooms = self._announcement_rooms(record.source_channel)
+            if not rooms:
+                self.logger.debug(
+                    "Captured Mesh Beacon %s from %s; no Matrix room is mapped "
+                    "for announcement",
+                    record.record_id,
+                    sender,
+                )
+
+        stale = False
+        if announce_is_valid and announce:
+            with self._history_lock:
+                stale = not self._is_current_offer(record, offer_payload)
+                if not stale:
+                    active_rooms = {
+                        room_id
+                        for room_id in rooms
+                        if room_id not in record.dismissed_rooms
+                        and (repeats or room_id not in record.announced_rooms)
+                    }
+                    for room_id in list(record.pending_announcements):
+                        if repeats or room_id not in active_rooms:
+                            del record.pending_announcements[room_id]
+                    if not repeats:
+                        for room_id in active_rooms:
+                            record.pending_announcements.setdefault(
+                                room_id, _new_announcement_tx_id()
+                            )
+
+        saved = await self._persist_history()
+        if not announce_is_valid or not announce or not rooms:
+            return True
+        if stale:
+            return True
+        if not saved:
+            self.logger.warning(
+                "Skipping Mesh Beacon announcement: saved state could not be updated"
             )
             return True
 
         body = self._announcement_text(record)
         # A room is recorded as announced only when the send response proves
-        # an accepted event id; an unconfirmed send stays retryable so a
-        # later beacon from the node announces again.
+        # an accepted event id. An unconfirmed send stays retryable with the
+        # same per-room transaction id, persisted above before dispatch.
         from mmrelay.matrix.outbound import accepted_event_id
 
         changed = False
         for room_id in rooms:
             with self._history_lock:
+                if not self._is_current_offer(record, offer_payload):
+                    break
                 if room_id in record.dismissed_rooms:
                     continue
                 if not repeats and room_id in record.announced_rooms:
                     continue
+                if repeats:
+                    transaction_id = _new_announcement_tx_id()
+                else:
+                    pending_tx_id = record.pending_announcements.get(room_id)
+                    if pending_tx_id is None:
+                        continue
+                    transaction_id = pending_tx_id
             try:
-                response = await self.send_matrix_message(room_id, body, formatted=True)
+                response = await self.send_matrix_message(
+                    room_id,
+                    body,
+                    formatted=True,
+                    transaction_id=transaction_id,
+                )
             except Exception:
                 self.logger.exception(
                     "Failed to announce Mesh Beacon in Matrix room %s", room_id
                 )
                 continue
             if accepted_event_id(response, room_id) is None:
-                self.logger.warning(
-                    "Failed to announce Mesh Beacon in Matrix room %s: "
-                    "send was not confirmed",
-                    room_id,
-                )
+                if response is None:
+                    self.logger.warning(
+                        "Failed to announce Mesh Beacon in Matrix room %s: "
+                        "send was not attempted",
+                        room_id,
+                    )
+                else:
+                    self.logger.warning(
+                        "Failed to announce Mesh Beacon in Matrix room %s: "
+                        "send was not confirmed",
+                        room_id,
+                    )
                 continue
             with self._history_lock:
+                if not self._is_current_offer(record, offer_payload):
+                    break
+                if room_id in record.dismissed_rooms:
+                    continue
+                if not repeats:
+                    if record.pending_announcements.get(room_id) != transaction_id:
+                        continue
+                    record.pending_announcements.pop(room_id, None)
                 if room_id not in record.announced_rooms:
                     record.announced_rooms.append(room_id)
                     changed = True
@@ -890,6 +980,7 @@ class Plugin(BasePlugin):
         with self._history_lock:
             if room_id not in target.dismissed_rooms:
                 target.dismissed_rooms.append(room_id)
+            target.pending_announcements.pop(room_id, None)
 
     def _clear_visible_records(
         self, visible: Sequence[_BeaconRecord], room_id: str
@@ -898,6 +989,7 @@ class Plugin(BasePlugin):
             for record in visible:
                 if room_id not in record.dismissed_rooms:
                     record.dismissed_rooms.append(room_id)
+                record.pending_announcements.pop(room_id, None)
         return len(visible)
 
     @staticmethod

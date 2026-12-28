@@ -745,6 +745,7 @@ class BasePlugin(ABC):
         message: str,
         formatted: bool = True,
         reply_to_event_id: str | None = None,
+        transaction_id: str | None = None,
     ) -> RoomSendResponse | RoomSendError | None:
         """
         Send a message to a Matrix room, optionally converting Markdown to HTML.
@@ -761,6 +762,7 @@ class BasePlugin(ABC):
             formatted: If True, convert `message` from Markdown to HTML and include it as formatted content; otherwise send plain text only.
             reply_to_event_id: When provided, the outgoing event includes an ``m.relates_to``
                                relation so Matrix clients render it as a reply to that event.
+            transaction_id: Optional Matrix transaction id forwarded to the SDK as ``tx_id``. Callers retrying the same announcement may reuse one id so the homeserver can deduplicate it; when omitted the SDK generates a fresh id.
 
         Returns:
             The Matrix client's `room_send` response exactly as returned by the SDK whenever a send was attempted — including a `RoomSendError` or a success-shaped response over a non-2xx status, which callers must classify themselves (see `mmrelay.matrix.outbound.accepted_event_id`) before logging success, storing mappings, or replaying — or `None` if the Matrix client could not be obtained or if the room's encryption state could not be proven for a safe send (no message is sent on that refusal, so no response exists to return).
@@ -796,12 +798,15 @@ class BasePlugin(ABC):
             content["formatted_body"] = markdown.markdown(message)
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
-        return await matrix_client.room_send(
-            room_id=room_id,
-            message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
-            content=content,
-            ignore_unverified_devices=True,
-        )
+        send_kwargs: dict[str, Any] = {
+            "room_id": room_id,
+            "message_type": MATRIX_EVENT_TYPE_ROOM_MESSAGE,
+            "content": content,
+            "ignore_unverified_devices": True,
+        }
+        if transaction_id is not None:
+            send_kwargs["tx_id"] = transaction_id
+        return await matrix_client.room_send(**send_kwargs)
 
     async def send_matrix_reaction(
         self, room_id: str, event_id: str, emoji: str

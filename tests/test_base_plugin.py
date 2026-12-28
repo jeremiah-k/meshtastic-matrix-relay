@@ -733,6 +733,7 @@ class TestBasePlugin(unittest.TestCase):
                 call_args.kwargs["message_type"], MATRIX_EVENT_TYPE_ROOM_MESSAGE
             )
             self.assertIs(call_args.kwargs["ignore_unverified_devices"], True)
+            self.assertNotIn("tx_id", call_args.kwargs)
 
         asyncio.run(run_test())
 
@@ -758,6 +759,29 @@ class TestBasePlugin(unittest.TestCase):
             self.assertIsNone(result)
             mock_matrix_client.room_send.assert_not_awaited()
             plugin.logger.error.assert_called()
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_send_matrix_message_forwards_transaction_id(self, mock_connect_matrix):
+        """An explicit transaction id is forwarded to the SDK as tx_id."""
+        plugin = MockPlugin()
+        mock_matrix_client = AsyncMock()
+        raw_response = MagicMock(event_id="$sent")
+        mock_matrix_client.room_send = AsyncMock(return_value=raw_response)
+        _confirm_plaintext(mock_matrix_client, "!room:matrix.org")
+        mock_connect_matrix.return_value = mock_matrix_client
+
+        async def run_test() -> None:
+            result = await plugin.send_matrix_message(
+                "!room:matrix.org",
+                "Test",
+                transaction_id="mmrelay-beacon-test",
+            )
+
+            self.assertIs(result, raw_response)
+            call_kwargs = mock_matrix_client.room_send.await_args.kwargs
+            self.assertEqual(call_kwargs["tx_id"], "mmrelay-beacon-test")
 
         asyncio.run(run_test())
 
