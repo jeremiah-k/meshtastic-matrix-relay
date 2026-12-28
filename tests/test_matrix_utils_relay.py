@@ -2643,6 +2643,7 @@ async def test_over_cap_cooldown_on_final_attempt_logs_diagnostic():
     cooldown exceeds the cap, so the loop stops with the cap diagnostic,
     no sleep after it, and `None`.
     """
+    sleep_calls.clear()
     mock_client = MagicMock()
     mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
     mock_client.room_get_state_event = AsyncMock(
