@@ -1,6 +1,9 @@
 """Direct tests for the shared outbound room-encryption proof."""
 
 import asyncio
+import subprocess  # nosec B404 - test helper runs a fixed interpreter argv
+import sys
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -419,3 +422,32 @@ def test_upload_rejects_malformed_mxc_uris(uri):
     from mmrelay.matrix.outbound import accepted_upload_uri
 
     assert accepted_upload_uri(upload_with(uri, 200)) is None
+
+
+def test_outbound_imports_first_in_a_fresh_interpreter():
+    """A fresh interpreter can import ``mmrelay.matrix.outbound`` first.
+
+    The facade import is deferred into the helpers that use it, so loading
+    the leaf module must not initialize ``mmrelay.matrix_utils`` — that
+    module imports relay and media, which import outbound at their own
+    module level and would cycle.
+    """
+    script = textwrap.dedent("""
+        import sys
+
+        import mmrelay.matrix.outbound as outbound
+
+        assert "mmrelay.matrix_utils" not in sys.modules
+        assert issubclass(outbound.OutboundPolicyError, RuntimeError)
+        assert callable(outbound.confirmed_room_encryption)
+        assert callable(outbound.accepted_event_id)
+        assert callable(outbound.accepted_upload_uri)
+        """)
+    result = subprocess.run(  # nosec B603
+        [sys.executable, "-W", "error", "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

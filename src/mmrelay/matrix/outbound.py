@@ -35,7 +35,6 @@ from nio import (
     UploadResponse,
 )
 
-import mmrelay.matrix_utils as facade
 from mmrelay.constants.network import MATRIX_ROOM_SEND_TIMEOUT
 from mmrelay.matrix.response import http_status
 
@@ -64,10 +63,17 @@ _MXC_URI_PATTERN = re.compile(
 )
 _MXC_SERVER_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9\-]*[A-Za-z0-9])?")
 
-_OUTBOUND_COMM_EXCEPTIONS: tuple[type[BaseException], ...] = (
-    *facade.NIO_COMM_EXCEPTIONS,
-    ClientError,
-)
+
+def _outbound_comm_exceptions() -> tuple[type[BaseException], ...]:
+    """Communication failures that leave the room's encryption state unconfirmable.
+
+    The facade import is deferred so this leaf module stays importable
+    first: ``mmrelay.matrix_utils`` imports the relay and media modules,
+    which import this one at their own module level.
+    """
+    import mmrelay.matrix_utils as facade
+
+    return (*facade.NIO_COMM_EXCEPTIONS, ClientError)
 
 
 class OutboundPolicyError(RuntimeError):
@@ -86,6 +92,8 @@ class OutboundPolicyError(RuntimeError):
 
 def _is_active_client(client: AsyncClient) -> bool:
     """Return whether the client is the one recorded as active by connect_matrix."""
+    import mmrelay.matrix_utils as facade
+
     return client is facade.matrix_client
 
 
@@ -144,7 +152,7 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
             raise OutboundPolicyError(
                 "unconfirmable_state", "Cannot confirm room encryption state"
             ) from None
-        except _OUTBOUND_COMM_EXCEPTIONS as exc:
+        except _outbound_comm_exceptions() as exc:
             raise OutboundPolicyError(
                 "unconfirmable_state", "Cannot confirm room encryption state"
             ) from exc
