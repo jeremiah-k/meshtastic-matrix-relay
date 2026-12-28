@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import logging
 from collections.abc import Callable
+
+from mmrelay.matrix.key_recovery import drain_missing_session_recovery
 
 __all__ = ["close_matrix_client", "close_matrix_store"]
 
@@ -14,12 +17,29 @@ async def close_matrix_client(
 ) -> None:
     """Drain the provider close, then release the client's crypto store.
 
-    The SDK's ``AsyncClient.close()`` closes the HTTP session only; the
-    ordinary store database (a peewee ``SqliteDatabase`` holding the device
-    identity, keys, trust and sync cursor) is closed in a ``finally`` so it
-    releases even when the provider close fails, without masking a
-    cancellation or the provider's exception.
+    Before closing, the key recovery scheduler bound to this client stops
+    admitting new key requests and cancels and drains its work, so no key
+    request outlives the client. The SDK's ``AsyncClient.close()`` closes the
+    HTTP session only; the ordinary store database (a peewee ``SqliteDatabase``
+    holding the device identity, keys, trust and sync cursor) is closed in a
+    ``finally`` so it releases even when the provider close fails, without
+    masking a cancellation or the provider's exception.
+
+    A cancellation that arrives while the drain is still waiting releases the
+    store synchronously and propagates unchanged: the cleanup never loses the
+    store release to a cancelled drain, and it never starts an unbounded
+    provider close after the cancellation.
     """
+    try:
+        await drain_missing_session_recovery(client)
+    except asyncio.CancelledError:
+        close_matrix_store(client, logger)
+        raise
+    except Exception:
+        # A failed drain must not mask the client close or the store release.
+        (logger or logging.getLogger(__name__)).warning(
+            "Matrix key recovery drain failed", exc_info=True
+        )
     try:
         close = getattr(client, "close", None)
         if callable(close):

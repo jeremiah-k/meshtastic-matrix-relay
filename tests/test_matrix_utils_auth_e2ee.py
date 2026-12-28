@@ -1,24 +1,31 @@
 """Tests for Matrix utility E2EE (End-to-End Encryption) functions."""
 
 import asyncio
+import contextlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import ToDeviceError, ToDeviceResponse
+from nio import ToDeviceResponse
 
 import mmrelay.matrix_utils as matrix_utils_module
 from mmrelay.constants.app import CREDENTIALS_FILENAME
 from mmrelay.matrix_utils import (
-    NioRemoteTransportError,
     connect_matrix,
     login_matrix_bot,
     on_decryption_failure,
 )
 
 pytestmark = pytest.mark.asyncio
+
+# Real asyncio primitives captured at import time: several tests patch
+# asyncio.sleep/asyncio.wait_for globally to keep retry paths fast, and the
+# helpers below must keep pumping the real event loop while that patch is
+# active.
+_real_sleep = asyncio.sleep
+_real_wait_for = asyncio.wait_for
 
 
 def _matrix_capabilities(
@@ -52,47 +59,78 @@ def matrix_capabilities_available(monkeypatch):
     )
 
 
-async def test_on_decryption_failure():
-    """Test on_decryption_failure handles decryption failures with retry logic."""
+def _make_session_event(session_id: str) -> MagicMock:
+    event = MagicMock()
+    event.event_id = f"$event-{session_id}"
+    event.session_id = session_id
+    return event
 
-    # Create mock room and event
+
+async def _await_condition(condition, timeout: float = 2.0) -> None:
+    """Bounded, deterministic wait for a background scheduler state change."""
+
+    async def poll() -> None:
+        while not condition():
+            await _real_sleep(0)
+
+    await _real_wait_for(poll(), timeout)
+
+
+async def _pump_loops(ticks: int = 10) -> None:
+    for _ in range(ticks):
+        await _real_sleep(0)
+
+
+def _other_tasks() -> list[asyncio.Task]:
+    current = asyncio.current_task()
+    return [task for task in asyncio.all_tasks() if task is not current]
+
+
+async def test_on_decryption_failure():
+    """The callback schedules bounded recovery without awaiting key-request HTTP inline."""
+    from mmrelay.matrix.key_recovery import RoomKeyRequestResponse
+
     mock_room = MagicMock()
     mock_room.room_id = "!room123:matrix.org"
     mock_event = MagicMock()
     mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
+    mock_event.session_id = "session-123"
 
     with (
         patch("mmrelay.matrix_utils.matrix_client") as mock_client,
         patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
+        patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep,
     ):
         mock_client.user_id = "@bot:matrix.org"
         mock_client.device_id = "DEVICE123"
-        # Create a response mock that satisfies isinstance(response, ToDeviceResponse)
-        mock_response = MagicMock(spec=ToDeviceResponse)
-        mock_client.to_device = AsyncMock(return_value=mock_response)
+        mock_client.outgoing_key_requests = {}
+        requests = []
 
-        # Test successful key request - should exit after first success
+        async def request_room_key(event, tx_id=None):
+            requests.append((event.session_id, tx_id))
+            return RoomKeyRequestResponse(
+                tx_id, event.session_id, mock_room.room_id, "m.megolm.v1.aes-sha2"
+            )
+
+        mock_client.request_room_key = request_room_key
+
         await on_decryption_failure(mock_room, mock_event)
+        await _await_condition(lambda: len(requests) == 1)
+        await _pump_loops()
 
-        # Verify the event was patched with room_id
+        # The room_id correction is preserved.
         assert mock_event.room_id == "!room123:matrix.org"
-        # Verify key request was created and sent (only 1 call on success)
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-        assert mock_client.to_device.await_count == 1
-        mock_client.to_device.assert_awaited_once_with({"type": "m.room_key_request"})
-        # Verify logging - error about decryption failure, 1 info message on success
-        assert mock_logger.error.call_count == 1  # Initial decryption failure
-        assert mock_logger.info.call_count == 1  # Success message
-        # Verify single sleep after success with key-sharing delay.
-        assert [call.args[0] for call in mock_sleep.await_args_list] == [
-            matrix_utils_module.E2EE_KEY_SHARING_DELAY_SECONDS
-        ]
+        # One bounded background request through the SDK API, with a
+        # transaction id.
+        assert len(requests) == 1
+        assert requests[0][0] == "session-123"
+        assert isinstance(requests[0][1], str)
+        # Initial decryption-failure error plus the recovery's success info.
+        assert mock_logger.error.call_count == 1
+        assert mock_logger.info.call_count == 1
+        # No inline sleeps: neither backoff nor the key-sharing delay.
+        mock_sleep.assert_not_awaited()
+        assert not _other_tasks()
 
 
 async def test_on_decryption_failure_without_matrix_client_logs_and_returns():
@@ -141,320 +179,571 @@ async def test_on_decryption_failure_missing_device_id():
         mock_client.to_device.assert_not_awaited()
 
 
-async def test_on_decryption_failure_retry_on_exception():
-    """Test on_decryption_failure retries with exponential backoff on communication exceptions."""
-
+async def test_on_decryption_failure_returns_before_http_barrier():
+    """The callback returns while its key request is held on HTTP, so the next callback proceeds."""
     mock_room = MagicMock()
     mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
+    loop = asyncio.get_running_loop()
+    http_barrier = loop.create_future()
+
+    async def hold_http(event, tx_id=None):
+        await http_barrier
+        return MagicMock(spec=ToDeviceResponse)
+
+    first_event = _make_session_event("session-1")
+    second_event = _make_session_event("session-2")
+    dispatch_finished = asyncio.Event()
 
     with (
         patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
+        patch("mmrelay.matrix_utils.logger"),
+        patch("asyncio.sleep", new_callable=AsyncMock),
     ):
-        max_attempts = matrix_utils_module.E2EE_KEY_REQUEST_MAX_ATTEMPTS
         mock_client.user_id = "@bot:matrix.org"
         mock_client.device_id = "DEVICE123"
-        # Create a response mock that satisfies isinstance(response, ToDeviceResponse)
-        mock_response = MagicMock(spec=ToDeviceResponse)
-        # Fail until the final allowed attempt, then succeed.
-        mock_client.to_device = AsyncMock(
-            side_effect=[
-                *[
-                    NioRemoteTransportError("Network error")
-                    for _ in range(max_attempts - 1)
-                ],
-                mock_response,
-            ]
+        mock_client.outgoing_key_requests = {}
+        mock_client.request_room_key = hold_http
+        mock_client.to_device = hold_http  # the legacy inline loop blocks here
+
+        async def sdk_style_dispatch():
+            # The SDK awaits event callbacks one at a time; emulate that
+            # dispatch so a blocking first callback delays the second.
+            await on_decryption_failure(mock_room, first_event)
+            await on_decryption_failure(mock_room, second_event)
+            dispatch_finished.set()
+
+        dispatcher = asyncio.create_task(sdk_style_dispatch())
+        try:
+            # Under the inline loop this times out: the first callback is
+            # parked on the held to-device HTTP and the second callback
+            # cannot run.
+            await _real_wait_for(dispatch_finished.wait(), timeout=1.0)
+            assert dispatch_finished.is_set()
+        finally:
+            http_barrier.set_result(None)
+            dispatcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await dispatcher
+        # No key-request work leaks past the dispatch.
+        await _await_condition(lambda: not _other_tasks())
+        assert not _other_tasks()
+
+
+async def test_missing_session_burst_and_duplicate_limits():
+    """One in-flight request per session; 4 active, 32 waiting; overflow drops rate-limited."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    loop = asyncio.get_running_loop()
+    barrier = loop.create_future()
+    requested_sessions = []
+
+    async def hold_request(event, tx_id=None):
+        requested_sessions.append(event.session_id)
+        await barrier
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
         )
 
-        await on_decryption_failure(mock_room, mock_event)
+    client.request_room_key = hold_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
 
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
+    # A duplicate request for a session already being recovered is a no-op.
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+
+    # Fill the remaining active slots (3), the waiting queue (32), and drop
+    # the overflow (3 more sessions).
+    for index in range(2, 40):
+        recovery.request(_make_session_event(f"session-{index}"), "!room:example.org")
+
+    await _pump_loops()
+    assert len(requested_sessions) == 4  # only the active slots transmit
+    assert len(set(requested_sessions)) == len(requested_sessions)  # no duplicates
+    assert "session-37" not in requested_sessions  # overflow never transmitted
+    assert len(logger.warning.call_args_list) == 1  # one rate-limited overflow warning
+
+    # Completed work frees capacity and waiting sessions start in order.
+    barrier.set_result(None)
+    await _await_condition(lambda: len(requested_sessions) == 36)
+    await _pump_loops()
+    assert len(requested_sessions) == 36  # 4 active + 32 waiting, never the overflow
+    assert logger.warning.call_count == 1  # still a single rate-limited warning
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_retries_transient_errors_with_same_tx_id():
+    """Transient transport failures retry with backoff on the same transaction id."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RemoteTransportError,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+    responses = [
+        RemoteTransportError("Network error"),
+        RemoteTransportError("Network error"),
+        RoomKeyRequestResponse(
+            "proof-tx", "session-1", "!room:example.org", "m.megolm.v1.aes-sha2"
+        ),
+    ]
+
+    async def flaky_request(event, tx_id=None):
+        attempts.append(tx_id)
+        outcome = responses.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    client.request_room_key = flaky_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+
+        assert len(set(attempts)) == 1  # every retry reuses the transaction id
+        assert len(responses) == 0
+        assert logger.warning.call_count == 2  # two transient warnings
+        assert logger.info.call_count == 1  # one success info
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0, 4.0]
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_stops_after_max_attempts():
+    """Recovery stops after the configured attempt cap and never resends."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery, RemoteTransportError
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def failing_request(event, tx_id=None):
+        attempts.append(tx_id)
+        raise RemoteTransportError("Network error")
+
+    client.request_room_key = failing_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+
+        assert len(attempts) == 3  # bounded retries, then terminal
+        assert logger.error.call_count == 1  # exhaustion recorded once, type only
+        assert logger.exception.call_count == 0  # no exc_info: no server text
+        assert logger.info.call_count == 0
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_room_key_request_error_status_split():
+    """Rate-limited request errors retry; terminal statuses stop immediately."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestError,
+        RoomKeyRequestResponse,
+    )
+
+    def make_client() -> MagicMock:
+        client = MagicMock()
+        client.user_id = "@bot:matrix.org"
+        client.device_id = "DEVICE123"
+        client.outgoing_key_requests = {}
+        return client
+
+    # A rate-limited error is transient: one retry, then success.
+    transient_client = make_client()
+    transient_attempts = []
+
+    async def limited_then_success(event, tx_id=None):
+        transient_attempts.append(tx_id)
+        if len(transient_attempts) == 1:
+            return RoomKeyRequestError("rate limited", "M_LIMIT_EXCEEDED")
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
         )
-        # Verify all attempts were made.
-        assert mock_client.to_device.await_count == max_attempts
-        # Verify warnings were logged for failures before success
-        assert mock_logger.warning.call_count == max_attempts - 1
-        # Verify success info message (only on final successful attempt)
-        assert mock_logger.info.call_count == 1
-        # Compute expected sleep list: exponential backoff for first (max_attempts-1) retries, then key-sharing delay
-        expected_sleep_list = []
-        for attempt in range(1, max_attempts):  # attempts 1 to max_attempts-1
-            delay = min(
-                matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY * (2 ** (attempt - 1)),
-                matrix_utils_module.E2EE_KEY_REQUEST_MAX_DELAY,
+
+    transient_client.request_room_key = limited_then_success
+    transient_logger = MagicMock()
+    transient_recovery = MissingSessionRecovery(transient_client, transient_logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        transient_recovery.request(
+            _make_session_event("session-a"), "!room:example.org"
+        )
+        await _await_condition(lambda: len(transient_attempts) == 2)
+        await _pump_loops()
+        assert transient_logger.info.call_count == 1
+    await transient_recovery.drain()
+
+    # A terminal status never retries.
+    permanent_client = make_client()
+    permanent_attempts = []
+
+    async def forbidden(event, tx_id=None):
+        permanent_attempts.append(tx_id)
+        return RoomKeyRequestError("not allowed", "M_FORBIDDEN")
+
+    permanent_client.request_room_key = forbidden
+    permanent_logger = MagicMock()
+    permanent_recovery = MissingSessionRecovery(permanent_client, permanent_logger)
+
+    permanent_recovery.request(_make_session_event("session-b"), "!room:example.org")
+    await _await_condition(lambda: len(permanent_attempts) == 1)
+    await _pump_loops()
+    assert len(permanent_attempts) == 1  # terminal after the first attempt
+    assert permanent_logger.info.call_count == 0
+    await permanent_recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_backoff_caps_at_max_delay(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Transient backoff respects the base delay and the configured cap."""
+    from mmrelay.matrix import key_recovery
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery, RoomKeyRequestError
+
+    monkeypatch.setattr(key_recovery, "E2EE_KEY_REQUEST_BASE_DELAY", 20)
+    monkeypatch.setattr(key_recovery, "E2EE_KEY_REQUEST_MAX_DELAY", 30.0)
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def rate_limited(event, tx_id=None):
+        attempts.append(tx_id)
+        return RoomKeyRequestError("slow down", "M_LIMIT_EXCEEDED")
+
+    client.request_room_key = rate_limited
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [20, 30.0]
+    await recovery.drain()
+
+
+async def test_missing_session_recovery_unexpected_response_type_retries():
+    """An unrecognized response kind is treated as transient and retried."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def odd_then_success(event, tx_id=None):
+        attempts.append(tx_id)
+        if len(attempts) < 3:
+            return object()
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+
+    client.request_room_key = odd_then_success
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+        assert logger.warning.call_count == 2
+        assert logger.info.call_count == 1
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0, 4.0]
+    await recovery.drain()
+
+
+async def test_missing_session_recovery_attempt_timeout_is_bounded():
+    """Each attempt is bounded by the configured per-attempt timeout."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    timeouts_seen = []
+
+    async def hanging_request(event, tx_id=None):
+        await _real_sleep(3600)
+
+    client.request_room_key = hanging_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger, attempt_timeout=0.05)
+
+    async def capturing_wait_for(awaitable, timeout=None):
+        timeouts_seen.append(timeout)
+        return await _real_wait_for(awaitable, timeout)
+
+    with (
+        patch("asyncio.sleep", new_callable=AsyncMock),
+        patch("asyncio.wait_for", side_effect=capturing_wait_for),
+    ):
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        # Wait for the recovery task itself: the per-attempt timeouts run on
+        # the real clock, so the third attempt's timeout must fire before the
+        # exhaustion is logged.
+        await _await_condition(lambda: not _other_tasks(), timeout=5.0)
+
+        assert set(timeouts_seen) == {0.05}  # every attempt bounded identically
+        assert logger.error.call_count == 1  # exhaustion recorded once, type only
+        assert logger.exception.call_count == 0  # no exc_info: no server text
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_failed_task_frees_capacity():
+    """A terminally failed task releases its active slot for queued sessions."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery, RoomKeyRequestError
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    requested = []
+
+    async def forbidden(event, tx_id=None):
+        requested.append(event.session_id)
+        return RoomKeyRequestError("not allowed", "M_FORBIDDEN")
+
+    client.request_room_key = forbidden
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger, max_active=2, max_waiting=4)
+
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+    recovery.request(_make_session_event("session-2"), "!room:example.org")
+    recovery.request(_make_session_event("session-3"), "!room:example.org")
+    await _await_condition(lambda: len(requested) == 3)
+    await _pump_loops()
+    assert len(requested) == 3  # the failed tasks freed room for the third
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_localprotocolerror_split():
+    """A corroborated duplicate raise is benign; anything else stops the recovery."""
+    from mmrelay.matrix.key_recovery import LocalProtocolError, MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def raising_request(event, tx_id=None):
+        attempts.append(event.session_id)
+        if event.session_id == "session-benign":
+            # The SDK recorded the request between our check and the send.
+            client.outgoing_key_requests["session-benign"] = object()
+            raise LocalProtocolError(
+                "A key sharing request is already sent out for this session id."
             )
-            expected_sleep_list.append(delay)
-        expected_sleep_list.append(matrix_utils_module.E2EE_KEY_SHARING_DELAY_SECONDS)
-        assert [
-            call.args[0] for call in mock_sleep.await_args_list
-        ] == expected_sleep_list
-
-
-async def test_on_decryption_failure_all_retries_fail():
-    """Test on_decryption_failure logs error after all retries are exhausted."""
-
-    mock_room = MagicMock()
-    mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
-
-    with (
-        patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
-    ):
-        mock_client.user_id = "@bot:matrix.org"
-        mock_client.device_id = "DEVICE123"
-        # All attempts fail
-        mock_client.to_device = AsyncMock(
-            side_effect=NioRemoteTransportError("Network error")
-        )
-
-        await on_decryption_failure(mock_room, mock_event)
-
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-        # Compute expected values from constants
-        max_attempts = matrix_utils_module.E2EE_KEY_REQUEST_MAX_ATTEMPTS
-        # Verify all attempts were made
-        assert mock_client.to_device.await_count == max_attempts
-        # Verify warnings for failures before final attempt
-        assert mock_logger.warning.call_count == max_attempts - 1
-        # Check that the final error message was logged (f-string format)
-        mock_logger.exception.assert_called_once()
-        # No info messages since all requests failed
-        assert mock_logger.info.call_count == 0
-        # Compute expected sleep list: exponential backoff for first (max_attempts-1) retries
-        # No backoff after final failure
-        expected_sleep_list = []
-        for attempt in range(1, max_attempts):  # attempts 1 to max_attempts-1
-            delay = min(
-                matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY * (2 ** (attempt - 1)),
-                matrix_utils_module.E2EE_KEY_REQUEST_MAX_DELAY,
+        if event.session_id == "session-uncorroborated":
+            raise LocalProtocolError(
+                "A key sharing request is already sent out for this session id."
             )
-            expected_sleep_list.append(delay)
-        assert [
-            call.args[0] for call in mock_sleep.await_args_list
-        ] == expected_sleep_list
+        raise LocalProtocolError("Matrix store and olm account is not loaded.")
+
+    client.request_room_key = raising_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    recovery.request(_make_session_event("session-benign"), "!room:example.org")
+    recovery.request(_make_session_event("session-uncorroborated"), "!room:example.org")
+    recovery.request(_make_session_event("session-storeless"), "!room:example.org")
+    await _await_condition(lambda: len(attempts) == 3)
+    await _pump_loops()
+
+    assert sorted(attempts) == [
+        "session-benign",
+        "session-storeless",
+        "session-uncorroborated",
+    ]
+    # Each session stopped without a retry; only the corroborated duplicate
+    # was treated as benign information.
+    assert logger.info.call_count == 1
+    assert logger.error.call_count == 2
+    await recovery.drain()
+    assert not _other_tasks()
 
 
-async def test_on_decryption_failure_to_device_error():
-    """Test on_decryption_failure handles ToDeviceError (server-side error) with retry."""
+async def test_missing_session_recovery_pending_diagnostic_is_rate_limited(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """An SDK-pending session dedups without replay and reports rate-limited diagnostics."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
 
-    mock_room = MagicMock()
-    mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
+    clock = {"now": 100.0}
+
+    def fake_monotonic() -> float:
+        return clock["now"]
+
+    monkeypatch.setattr("mmrelay.matrix.key_recovery.monotonic", fake_monotonic)
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {"session-pending": object()}
+    transmitted = []
+
+    async def request_room_key(event, tx_id=None):
+        transmitted.append(event.session_id)
+        return None
+
+    client.request_room_key = request_room_key
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    for _ in range(3):
+        recovery.request(_make_session_event("session-pending"), "!room:example.org")
+    await _pump_loops()
+    assert transmitted == []  # a pending SDK request is a dedup no-op, never replayed
+    assert logger.warning.call_count == 1  # threshold reached once
+
+    for _ in range(2):
+        recovery.request(_make_session_event("session-pending"), "!room:example.org")
+    await _pump_loops()
+    assert logger.warning.call_count == 1  # rate-limited within the window
+
+    clock["now"] += 301.0
+    recovery.request(_make_session_event("session-pending"), "!room:example.org")
+    await _pump_loops()
+    assert logger.warning.call_count == 2  # window elapsed: one more diagnostic
+    assert transmitted == []
+    await recovery.drain()
+
+
+async def test_missing_session_recovery_logs_stay_sanitized(caplog):
+    """A real logger records no response text, session ids, keys, or bodies."""
+    import logging
+
+    import aiohttp
+
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {"SESS-PENDING-ID": object()}
+    requested = []
+
+    async def failing_request(event, tx_id=None):
+        requested.append(event.session_id)
+        # Server-controlled text rides on the exception itself; the recovery
+        # must never let it reach a log line, including through a traceback.
+        raise aiohttp.ClientConnectionError(
+            "homeserver error carried SESS-SECRET-ID and SENDER-KEY-MATERIAL"
+        )
+
+    client.request_room_key = failing_request
+    logger = logging.getLogger("mmrelay.matrix.key_recovery.sanitizer-check")
+    logger.propagate = True
+    recovery = MissingSessionRecovery(client, logger, max_active=1, max_waiting=1)
+
+    def secret_event(session_id: str) -> MagicMock:
+        event = MagicMock()
+        # The public event id must stay independent of the secret session id.
+        event.event_id = "$event-public"
+        event.session_id = session_id
+        event.sender_key = "SENDER-KEY-MATERIAL"
+        event.body = "raw plaintext body"
+        return event
 
     with (
-        patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
+        caplog.at_level(
+            logging.DEBUG, logger="mmrelay.matrix.key_recovery.sanitizer-check"
+        ),
+        patch("asyncio.sleep", new_callable=AsyncMock),
     ):
-        mock_client.user_id = "@bot:matrix.org"
-        mock_client.device_id = "DEVICE123"
-        # First returns ToDeviceError (server error), second returns ToDeviceResponse (success)
-        mock_error = MagicMock(spec=ToDeviceError)
-        mock_response = MagicMock(spec=ToDeviceResponse)
-        mock_client.to_device = AsyncMock(
-            side_effect=[
-                mock_error,  # Server error on first attempt
-                mock_response,  # Success on second attempt
-            ]
-        )
+        recovery.request(secret_event("SESS-SECRET-ID"), "!room:example.org")
+        recovery.request(secret_event("SESS-SECOND-ID"), "!room:example.org")
+        recovery.request(secret_event("SESS-OVERFLOW-ID"), "!room:example.org")
+        for _ in range(3):
+            recovery.request(secret_event("SESS-PENDING-ID"), "!room:example.org")
+        await _await_condition(lambda: len(requested) == 6)
+        await _pump_loops()
+        await recovery.drain()
 
-        await on_decryption_failure(mock_room, mock_event)
-
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-        # Verify 2 attempts were made (error on first, success on second)
-        assert mock_client.to_device.await_count == 2
-        # Verify warning for the server error
-        assert mock_logger.warning.call_count == 1
-        # Verify success info message
-        assert mock_logger.info.call_count == 1
-        # Verify backoff after error and success key-sharing delay.
-        expected_sleep_list = [
-            matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY,
-            matrix_utils_module.E2EE_KEY_SHARING_DELAY_SECONDS,
-        ]
-        assert [
-            call.args[0] for call in mock_sleep.await_args_list
-        ] == expected_sleep_list
+    logged = caplog.text
+    assert "SESS-SECRET-ID" not in logged
+    assert "SESS-SECOND-ID" not in logged
+    assert "SESS-OVERFLOW-ID" not in logged
+    assert "SESS-PENDING-ID" not in logged
+    assert "SENDER-KEY-MATERIAL" not in logged
+    assert "raw plaintext body" not in logged
+    assert "homeserver error carried" not in logged
+    assert "Traceback" not in logged
+    # The sanitized exhaustion and pending diagnostics still reached the log.
+    assert any("failed after 3 attempts" in record.message for record in caplog.records)
+    assert any("remain outstanding" in record.message for record in caplog.records)
 
 
-async def test_on_decryption_failure_backoff_caps_at_max_delay():
-    """
-    Verify exponential backoff caps at the configured maximum delay when repeated to-device failures occur.
+async def test_missing_session_recovery_drain_cancels_and_stops_admission():
+    """Drain cancels in-flight work, drops queued work, and blocks new admissions."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
 
-    This test simulates repeated ToDeviceError responses from the Matrix client's to_device call and asserts that on_decryption_failure schedules retries with asyncio.sleep delays that respect E2EE_KEY_REQUEST_BASE_DELAY and do not exceed E2EE_KEY_REQUEST_MAX_DELAY (expected sleep calls: 20, then capped 30.0). It also verifies the key request is created for the configured bot user and device.
-    """
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    events = []
 
-    mock_room = MagicMock()
-    mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
+    async def hanging_request(event, tx_id=None):
+        events.append("started")
+        try:
+            await _real_sleep(3600)
+        except asyncio.CancelledError:
+            events.append("cancelled")
+            raise
 
-    with (
-        patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch("mmrelay.matrix_utils.E2EE_KEY_REQUEST_MAX_ATTEMPTS", 3),
-        patch("mmrelay.matrix_utils.E2EE_KEY_REQUEST_BASE_DELAY", 20),
-        patch("mmrelay.matrix_utils.E2EE_KEY_REQUEST_MAX_DELAY", 30.0),
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
-    ):
-        mock_client.user_id = "@bot:matrix.org"
-        mock_client.device_id = "DEVICE123"
-        # Keep returning ToDeviceError so retries continue until max attempts.
-        mock_error = MagicMock(spec=ToDeviceError)
-        mock_client.to_device = AsyncMock(
-            side_effect=[mock_error, mock_error, mock_error]
-        )
+    client.request_room_key = hanging_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
 
-        await on_decryption_failure(mock_room, mock_event)
+    recovery.request(_make_session_event("session-1"), "!room:example.org")
+    recovery.request(_make_session_event("session-2"), "!room:example.org")
+    await _await_condition(lambda: events == ["started", "started"])
+    assert len(_other_tasks()) == 2  # two active recovery tasks
 
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-        assert (
-            mock_client.to_device.await_count
-            == matrix_utils_module.E2EE_KEY_REQUEST_MAX_ATTEMPTS
-        )
-        assert [call.args[0] for call in mock_sleep.await_args_list] == [
-            matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY,
-            min(
-                matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY * 2,
-                matrix_utils_module.E2EE_KEY_REQUEST_MAX_DELAY,
-            ),
-        ]
-        # Initial decryption error + terminal retry exhaustion error.
-        assert mock_logger.error.call_count == 2
-        assert mock_logger.info.call_count == 0
+    await recovery.drain()
+    assert events == ["started", "started", "cancelled", "cancelled"]
 
-
-async def test_on_decryption_failure_unexpected_response_type():
-    """Unexpected to_device response types should be logged and retried with backoff."""
-
-    mock_room = MagicMock()
-    mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
-
-    with (
-        patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
-    ):
-        mock_client.user_id = "@bot:matrix.org"
-        mock_client.device_id = "DEVICE123"
-        # Return an unexpected type for all attempts to exercise fallback handling.
-        max_attempts = matrix_utils_module.E2EE_KEY_REQUEST_MAX_ATTEMPTS
-        mock_client.to_device = AsyncMock(side_effect=[object()] * max_attempts)
-
-        await on_decryption_failure(mock_room, mock_event)
-
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-        assert mock_client.to_device.await_count == max_attempts
-        # Compute expected sleep list: exponential backoff for first (max_attempts-1) retries
-        # No backoff after final failure
-        expected_sleep_list = []
-        for attempt in range(1, max_attempts):  # attempts 1 to max_attempts-1
-            delay = min(
-                matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY * (2 ** (attempt - 1)),
-                matrix_utils_module.E2EE_KEY_REQUEST_MAX_DELAY,
-            )
-            expected_sleep_list.append(delay)
-        assert [
-            call.args[0] for call in mock_sleep.await_args_list
-        ] == expected_sleep_list
-        # Warning for each unexpected response
-        assert mock_logger.warning.call_count == max_attempts
-        assert (
-            mock_logger.error.call_count == 2
-        )  # initial decryption + final retry failure
-
-
-async def test_on_decryption_failure_timeout_on_to_device():
-    """Test on_decryption_failure handles asyncio.TimeoutError from the to-device wrapper."""
-
-    mock_room = MagicMock()
-    mock_room.room_id = "!room123:matrix.org"
-    mock_event = MagicMock()
-    mock_event.event_id = "$event123"
-    mock_event.as_key_request.return_value = {"type": "m.room_key_request"}
-
-    with (
-        patch("mmrelay.matrix_utils.matrix_client") as mock_client,
-        patch("mmrelay.matrix_utils.logger") as mock_logger,
-        patch(
-            "mmrelay.matrix_utils.asyncio.sleep", new_callable=AsyncMock
-        ) as mock_sleep,
-        patch("mmrelay.matrix_utils.asyncio.wait_for") as mock_wait_for,
-    ):
-        mock_client.user_id = "@bot:matrix.org"
-        mock_client.device_id = "DEVICE123"
-        mock_client.to_device = AsyncMock(return_value=MagicMock(spec=ToDeviceResponse))
-
-        async def mock_wait_for_impl(coro, timeout):
-            assert timeout == matrix_utils_module.MATRIX_TO_DEVICE_TIMEOUT
-            await coro
-            raise asyncio.TimeoutError()
-
-        mock_wait_for.side_effect = mock_wait_for_impl
-
-        await on_decryption_failure(mock_room, mock_event)
-
-        mock_event.as_key_request.assert_called_once_with(
-            "@bot:matrix.org", "DEVICE123"
-        )
-
-        # Compute expected values from constants
-        max_attempts = matrix_utils_module.E2EE_KEY_REQUEST_MAX_ATTEMPTS
-        assert mock_wait_for.await_count == max_attempts
-        # Verify all attempts were made via to_device calls
-        assert mock_client.to_device.await_count == max_attempts
-        # Verify warnings for failures before final attempt
-        assert mock_logger.warning.call_count == max_attempts - 1
-        # Verify final exception was logged
-        mock_logger.exception.assert_called_once()
-        # No info messages since all requests failed
-        assert mock_logger.info.call_count == 0
-        # Compute expected sleep list: exponential backoff for first (max_attempts-1) retries
-        # No backoff after final failure
-        expected_sleep_list = []
-        for attempt in range(1, max_attempts):  # attempts 1 to max_attempts-1
-            delay = min(
-                matrix_utils_module.E2EE_KEY_REQUEST_BASE_DELAY * (2 ** (attempt - 1)),
-                matrix_utils_module.E2EE_KEY_REQUEST_MAX_DELAY,
-            )
-            expected_sleep_list.append(delay)
-        assert [
-            call.args[0] for call in mock_sleep.await_args_list
-        ] == expected_sleep_list
+    # After the drain the client is retiring: nothing is admitted anymore.
+    recovery.request(_make_session_event("session-late"), "!room:example.org")
+    await _pump_loops()
+    assert events == ["started", "started", "cancelled", "cancelled"]
+    assert not _other_tasks()
 
 
 async def test_connect_matrix_e2ee_windows_disables(monkeypatch):
@@ -1422,3 +1711,153 @@ async def test_connect_matrix_e2ee_config_keyerror_handler(
         "Failed to determine E2EE status from config" in call.args[0]
         for call in mock_logger.warning.call_args_list
     )
+
+
+async def test_missing_session_recovery_registry_releases_closed_clients():
+    """A closed client and its scheduler are collectable once references drop."""
+    import gc
+    import weakref
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from mmrelay.matrix.key_recovery import get_recovery
+
+    deaths = []
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    recovery = get_recovery(client, MagicMock())
+    assert recovery is not None
+    refs = [
+        weakref.ref(client, lambda *_: deaths.append("client")),
+        weakref.ref(recovery, lambda *_: deaths.append("scheduler")),
+    ]
+    await close_matrix_client(client)
+    del client, recovery
+    gc.collect()
+    assert sorted(deaths) == ["client", "scheduler"]
+    assert len(refs) == 2  # the weakrefs themselves stayed alive to observe
+
+
+async def test_missing_session_recovery_refuses_unweakreferenceable_client():
+    """A client that cannot be weak-referenced is refused, not crashed on."""
+    from mmrelay.matrix.key_recovery import get_recovery
+
+    class _SolidClient:
+        __slots__ = ("user_id", "device_id", "outgoing_key_requests")
+
+        def __init__(self) -> None:
+            self.user_id = "@bot:matrix.org"
+            self.device_id = "DEVICE123"
+            self.outgoing_key_requests = {}
+
+    assert get_recovery(_SolidClient(), MagicMock()) is None
+
+
+async def test_missing_session_recovery_retries_aiohttp_connection_errors():
+    """Real SDK connection failures are transient within the bounded budget.
+
+    A dropped connection retries with backoff and then succeeds; a
+    certificate-connection failure rides the same bounded transient set
+    and, while it persists, is retried under one transaction id until the
+    attempt bound terminates the session.
+    """
+    import aiohttp
+
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def connection_error_then_success(event, tx_id=None):
+        attempts.append(tx_id)
+        if len(attempts) == 1:
+            raise aiohttp.ClientConnectionError(
+                "server disconnected during the key request"
+            )
+        return RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+
+    client.request_room_key = connection_error_then_success
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+        assert len(set(attempts)) == 1  # same transaction id across the retry
+        assert logger.warning.call_count == 1  # one transient warning
+        assert logger.info.call_count == 1  # then success
+        assert logger.error.call_count == 0
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0]
+    await recovery.drain()
+    assert not _other_tasks()
+
+    # Certificate-connection failures ride the same bounded transient set
+    # (ClientConnectorSSLError subclasses ClientConnectionError): retried
+    # with the same transaction id, then terminal after max_attempts.
+    attempts.clear()
+
+    async def certificate_error_every_attempt(event, tx_id=None):
+        attempts.append(tx_id)
+        raise aiohttp.ClientConnectorSSLError(
+            None, OSError("certificate verify failed")
+        )
+
+    client.request_room_key = certificate_error_every_attempt
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-cert"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+        assert len(attempts) == 3  # bounded: never a fourth attempt
+        assert len(set(attempts)) == 1  # same transaction id across retries
+        assert logger.warning.call_count == 2  # transient classification
+        assert logger.info.call_count == 0
+        assert logger.error.call_count == 1  # terminal after the bound
+        assert logger.error.call_args.args[3] == "ClientConnectorSSLError"
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0, 4.0]
+    await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_missing_session_recovery_unexpected_response_type_exhaustion():
+    """Three unexpected response kinds exhaust the attempts and log one terminal error."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+    attempts = []
+
+    async def always_odd(event, tx_id=None):
+        attempts.append(tx_id)
+        return object()
+
+    client.request_room_key = always_odd
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock) as mock_sleep:
+        recovery.request(_make_session_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 3)
+        await _pump_loops()
+        assert len(attempts) == 3  # terminal: never a fourth attempt
+        assert logger.warning.call_count == 2
+        assert logger.info.call_count == 0
+        assert logger.error.call_count == 1
+        assert logger.exception.call_count == 0  # type name only, no exc_info
+        assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0, 4.0]
+    await recovery.drain()
+    assert not _other_tasks()

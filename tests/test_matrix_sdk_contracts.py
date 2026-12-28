@@ -586,6 +586,444 @@ def test_real_provider_retains_crypto_trust_cursor_and_identity_on_restart(
     assert after == before
 
 
+_REQUEST_ROOM_KEY_PROOF = """
+    import asyncio
+    import json
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nio import (
+        AsyncClient,
+        AsyncClientConfig,
+        MegolmEvent,
+        RoomKeyRequestError,
+        RoomKeyRequestResponse,
+        ToDeviceResponse,
+    )
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+
+    USER = "@relay:example.com"
+    DEVICE = "SDK-DEVICE"
+    ROOM_ID = "!sdk:example.com"
+
+    def megolm_event(session_id, event_id):
+        event = MegolmEvent(
+            {
+                "type": "m.room.encrypted",
+                "sender": "@peer:example.com",
+                "origin_server_ts": 1,
+                "event_id": event_id,
+                "room_id": ROOM_ID,
+            },
+            device_id="SDK-PEER",
+            ciphertext="cHJvb2Y=",
+            algorithm="m.megolm.v1.aes-sha2",
+            room_id=ROOM_ID,
+        )
+        event.sender_key = "proof-sender-key"
+        event.session_id = session_id
+        return event
+
+    def transport(status, body):
+        return SimpleNamespace(
+            status=status,
+            content_type="application/json",
+            content_disposition=None,
+            json=AsyncMock(return_value=dict(body)),
+        )
+
+    async def main():
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=sys.argv[1],
+            config=AsyncClientConfig(
+                encryption_enabled=True,
+                store_sync_tokens=True,
+                max_limit_exceeded=0,
+                max_timeouts=0,
+            ),
+        )
+        client.restore_login(USER, DEVICE, "test-sdk-access")
+        send_paths = []
+
+        async def request(*args, **kwargs):
+            send_paths.append(args[1])
+            return transport(200, {})
+
+        client.client_session = SimpleNamespace(
+            request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False
+        )
+        evidence = {}
+        try:
+            # The SDK API records the request once the success response lands.
+            response = await client.request_room_key(
+                megolm_event("proof-session-a", "$megolm-proof-a"), tx_id="proof-tx-a"
+            )
+            assert isinstance(response, RoomKeyRequestResponse), type(response).__name__
+            recorded = client.outgoing_key_requests.get("proof-session-a")
+            assert recorded is not None
+            evidence["recorded"] = {
+                "request_id": recorded.request_id,
+                "session_id": recorded.session_id,
+                "room_id": recorded.room_id,
+                "algorithm": recorded.algorithm,
+            }
+            evidence["persisted_request_ids"] = sorted(
+                client.store.load_outgoing_key_requests()
+            )
+
+            # An unqueued manual to_device send of the same message is not
+            # recorded as a pending request anywhere.
+            manual_message = megolm_event(
+                "proof-session-b", "$megolm-proof-b"
+            ).as_key_request(client.user_id, client.device_id)
+            manual = await client.to_device(manual_message)
+            assert isinstance(manual, ToDeviceResponse), type(manual).__name__
+            evidence["manual_to_device"] = {
+                "recorded": "proof-session-b" in client.outgoing_key_requests,
+                "persisted": "proof-session-b"
+                in client.store.load_outgoing_key_requests(),
+                "recipient": manual_message.recipient,
+                "recipient_device": manual_message.recipient_device,
+            }
+
+            # An error body parses as the error kind and records nothing.
+            async def failing_request(*args, **kwargs):
+                send_paths.append(args[1])
+                return transport(
+                    503,
+                    {"errcode": "M_LIMIT_EXCEEDED", "error": "rate limited proof"},
+                )
+
+            client.client_session = SimpleNamespace(
+                request=AsyncMock(side_effect=failing_request),
+                close=AsyncMock(),
+                closed=False,
+            )
+            error_response = await client.request_room_key(
+                megolm_event("proof-session-c", "$megolm-proof-c"), tx_id="proof-tx-c"
+            )
+            assert isinstance(error_response, RoomKeyRequestError), type(
+                error_response
+            ).__name__
+            evidence["error_response"] = {
+                "type": type(error_response).__name__,
+                "status_code": error_response.status_code,
+                "http_status": error_response.http_status,
+                "recorded": "proof-session-c" in client.outgoing_key_requests,
+            }
+
+            # Recipient contrast: explicit own-device requests target our own
+            # user on every device, while the SDK's wedged-sender re-requests
+            # (built the way olm_machine does for a wedged Olm session) target
+            # the sender's specific device.
+            own_request = megolm_event("proof-session-d", "$d").as_key_request(
+                client.user_id, client.device_id
+            )
+            wedged_request = megolm_event("proof-session-d", "$d").as_key_request(
+                "@peer:example.com", client.device_id, "proof-session-d", "SDK-PEER"
+            )
+            evidence["recipients"] = {
+                "own_request": [own_request.recipient, own_request.recipient_device],
+                "wedged_sender_request": [
+                    wedged_request.recipient,
+                    wedged_request.recipient_device,
+                ],
+            }
+        finally:
+            await client.close()
+            client.store.database.close()
+        print(json.dumps(evidence))
+    asyncio.run(main())
+"""
+
+_REQUEST_ROOM_KEY_DEDUP_READER = """
+    import asyncio
+    import json
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from nio import (
+        AsyncClient,
+        AsyncClientConfig,
+        LocalProtocolError,
+        MegolmEvent,
+    )
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+
+    ROOM_ID = "!sdk:example.com"
+
+    def megolm_event(session_id, event_id):
+        event = MegolmEvent(
+            {
+                "type": "m.room.encrypted",
+                "sender": "@peer:example.com",
+                "origin_server_ts": 1,
+                "event_id": event_id,
+                "room_id": ROOM_ID,
+            },
+            device_id="SDK-PEER",
+            ciphertext="cHJvb2Y=",
+            algorithm="m.megolm.v1.aes-sha2",
+            room_id=ROOM_ID,
+        )
+        event.sender_key = "proof-sender-key"
+        event.session_id = session_id
+        return event
+
+    async def main():
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=sys.argv[1],
+            config=AsyncClientConfig(
+                encryption_enabled=True,
+                store_sync_tokens=True,
+                max_limit_exceeded=0,
+                max_timeouts=0,
+            ),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        async def request(*args, **kwargs):
+            return SimpleNamespace(
+                status=200,
+                content_type="application/json",
+                content_disposition=None,
+                json=AsyncMock(return_value={}),
+            )
+
+        http = AsyncMock(side_effect=request)
+        client.client_session = SimpleNamespace(
+            request=http, close=AsyncMock(), closed=False
+        )
+        evidence = {}
+        try:
+            # Restart dedup premise: the request the writer phase sent is
+            # already outstanding before any local action.
+            evidence["pending_on_load"] = "proof-session-a" in client.outgoing_key_requests
+            queue_before = list(client.olm.outgoing_to_device_messages)
+            http_calls_before = http.await_count
+            raised = None
+            try:
+                await client.request_room_key(
+                    megolm_event("proof-session-a", "$megolm-proof-restart"),
+                    tx_id="proof-tx-restart",
+                )
+            except LocalProtocolError as exc:
+                raised = str(exc)
+            evidence["raised"] = raised
+            evidence["http_calls_during_dedup"] = http.await_count - http_calls_before
+            evidence["queue_unchanged"] = (
+                list(client.olm.outgoing_to_device_messages) == queue_before
+            )
+            evidence["still_persisted"] = (
+                "proof-session-a" in client.store.load_outgoing_key_requests()
+            )
+            evidence["http_total"] = http.await_count
+        finally:
+            await client.close()
+            client.store.database.close()
+        print(json.dumps(evidence))
+    asyncio.run(main())
+"""
+
+
+def test_real_sdk_request_room_key_records_and_persists(tmp_path: Path) -> None:
+    """The SDK API records and persists a key request; a manual to_device does not.
+
+    Against the real SDK with a disposable store: request_room_key() returns
+    RoomKeyRequestResponse, records the session in outgoing_key_requests and
+    persists it in the store; an unqueued manual to_device of the same
+    message records nothing; an error body parses as RoomKeyRequestError
+    with its status and records nothing; and explicit own-device requests
+    differ from the SDK's wedged-sender re-requests in recipients.
+    """
+    evidence = json.loads(run_sdk(_REQUEST_ROOM_KEY_PROOF, tmp_path))
+    assert evidence["recorded"] == {
+        "request_id": "proof-session-a",
+        "session_id": "proof-session-a",
+        "room_id": "!sdk:example.com",
+        "algorithm": "m.megolm.v1.aes-sha2",
+    }
+    assert evidence["persisted_request_ids"] == ["proof-session-a"]
+    assert evidence["manual_to_device"]["recorded"] is False
+    assert evidence["manual_to_device"]["persisted"] is False
+    assert evidence["manual_to_device"]["recipient"] == "@relay:example.com"
+    assert evidence["manual_to_device"]["recipient_device"] == "*"
+    assert evidence["error_response"]["type"] == "RoomKeyRequestError"
+    assert evidence["error_response"]["status_code"] == "M_LIMIT_EXCEEDED"
+    assert evidence["error_response"]["http_status"] == 503
+    assert evidence["error_response"]["recorded"] is False
+    assert evidence["recipients"]["own_request"] == ["@relay:example.com", "*"]
+    assert evidence["recipients"]["wedged_sender_request"] == [
+        "@peer:example.com",
+        "SDK-PEER",
+    ]
+
+
+def test_real_sdk_pending_room_key_request_dedups_restart(tmp_path: Path) -> None:
+    """An SDK-pending key request survives restart and dedups without side effects.
+
+    Against the real SDK with a disposable store: a request sent by a prior
+    process is already outstanding on load; a second request_room_key() for
+    the same session raises LocalProtocolError without an HTTP call, without
+    queueing or mutating any to-device message, and without expiring the
+    persisted request.
+    """
+    json.loads(run_sdk(_REQUEST_ROOM_KEY_PROOF, tmp_path))
+    evidence = json.loads(run_sdk(_REQUEST_ROOM_KEY_DEDUP_READER, tmp_path))
+    assert evidence["pending_on_load"] is True
+    assert evidence["raised"] == (
+        "A key sharing request is already sent out for this session id."
+    )
+    assert evidence["http_calls_during_dedup"] == 0
+    assert evidence["queue_unchanged"] is True
+    assert evidence["still_persisted"] is True
+    assert evidence["http_total"] == 0
+
+
+_REQUEST_ROOM_KEY_TRANSPORT_RETRY = """
+    import asyncio
+    import json
+    import logging
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+    from nio import AsyncClient, MegolmEvent
+    from nio.exceptions import LocalTransportError, RemoteTransportError
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_config import build_matrix_client_config
+    import mmrelay.matrix.key_recovery as key_recovery
+
+    ROOM_ID = "!sdk:example.com"
+
+    def megolm_event(session_id, event_id):
+        event = MegolmEvent(
+            {
+                "type": "m.room.encrypted",
+                "sender": "@peer:example.com",
+                "origin_server_ts": 1,
+                "event_id": event_id,
+                "room_id": ROOM_ID,
+            },
+            device_id="SDK-PEER",
+            ciphertext="cHJvb2Y=",
+            algorithm="m.megolm.v1.aes-sha2",
+            room_id=ROOM_ID,
+        )
+        event.sender_key = "proof-sender-key"
+        event.session_id = session_id
+        return event
+
+    async def main():
+        # Retry backoff must not sleep real seconds in a contract probe.
+        key_recovery.E2EE_KEY_REQUEST_BASE_DELAY = 0.01
+        key_recovery.E2EE_KEY_REQUEST_MAX_DELAY = 0.02
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=sys.argv[1],
+            config=build_matrix_client_config(
+                e2ee_enabled=True, max_limit_exceeded=0, max_timeouts=0
+            ),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        def transport(status, body):
+            return SimpleNamespace(
+                status=status,
+                content_type="application/json",
+                content_disposition=None,
+                json=AsyncMock(return_value=dict(body)),
+            )
+
+        calls = []
+        fail_next = {"v": False}
+
+        async def request(*args, **kwargs):
+            calls.append(args[1])
+            if fail_next["v"]:
+                fail_next["v"] = False
+                raise aiohttp.ClientConnectionError(
+                    "connection dropped mid key request"
+                )
+            return transport(200, {})
+
+        client.client_session = SimpleNamespace(
+            request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False
+        )
+        try:
+            # Pin the SDK class: with MMRelay's production limits a dropped
+            # connection surfaces as raw aiohttp.ClientConnectionError.
+            fail_next["v"] = True
+            raised = None
+            try:
+                await client.request_room_key(
+                    megolm_event("session-t", "$transport-t"), tx_id="tx-t"
+                )
+            except BaseException as exc:
+                raised = exc
+            assert isinstance(raised, aiohttp.ClientConnectionError), repr(raised)
+            assert not isinstance(raised, (LocalTransportError, RemoteTransportError))
+            # The failed attempt recorded nothing anywhere.
+            recorded_after_error = "session-t" in client.outgoing_key_requests
+            persisted_after_error = sorted(client.store.load_outgoing_key_requests())
+
+            # The scheduler's first attempt hits the same dropped connection
+            # and must retry the same session and succeed.
+            fail_next["v"] = True
+            recovery = key_recovery.get_recovery(
+                client, logging.getLogger("mmrelay.matrix.key_recovery")
+            )
+            assert recovery is not None
+            recovery.request(megolm_event("session-u", "$transport-u"), ROOM_ID)
+            for _ in range(500):
+                if "session-u" in client.outgoing_key_requests:
+                    break
+                await asyncio.sleep(0.01)
+            evidence = {
+                "raised": type(raised).__name__,
+                "recorded_after_error": recorded_after_error,
+                "persisted_after_error": persisted_after_error,
+                "recovered": "session-u" in client.outgoing_key_requests,
+                "http_calls": len(calls),
+            }
+            assert evidence["recorded_after_error"] is False
+            assert evidence["persisted_after_error"] == []
+            assert evidence["recovered"]
+            assert evidence["http_calls"] == 3
+        finally:
+            await key_recovery.drain_missing_session_recovery(client)
+            await client.close()
+            client.store.database.close()
+        print(json.dumps(evidence))
+    asyncio.run(main())
+"""
+
+
+def test_real_sdk_connection_error_is_transient_for_recovery(tmp_path: Path) -> None:
+    """A dropped connection is transient for the scheduler against the real SDK.
+
+    With MMRelay's production retry limits, ``request_room_key`` raises the
+    raw ``aiohttp.ClientConnectionError`` (never a nio transport class) and
+    records nothing; the scheduler's first attempt hits the same dropped
+    connection, classifies it as transient, retries the same session, and
+    succeeds on its second HTTP call.
+    """
+    evidence = json.loads(run_sdk(_REQUEST_ROOM_KEY_TRANSPORT_RETRY, tmp_path))
+    assert evidence["raised"] == "ClientConnectionError"
+    assert evidence["recorded_after_error"] is False
+    assert evidence["persisted_after_error"] == []
+    assert evidence["recovered"] is True
+    assert evidence["http_calls"] == 3
+
+
 @pytest.mark.skipif(
     not os.environ.get("MMRELAY_PREVIOUS_SDK_PYTHON"),
     reason="Requires an isolated previous-SDK interpreter",
@@ -880,6 +1318,105 @@ _CLOSE_HELPER_CANCELLATION = """
 """
 
 
+_CLOSE_HELPER_CANCELLED_DURING_DRAIN = """
+    import asyncio
+    import fcntl
+    import json
+    import os
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from mmrelay.matrix.key_recovery import get_recovery
+    from nio import AsyncClient, AsyncClientConfig
+
+    USER_ID = "@relay:example.com"
+    DEVICE_ID = "SDK-DEVICE"
+
+    def lease_path(store_dir):
+        return str(store_dir / (USER_ID + "_" + DEVICE_ID + ".db")) + ".ingest.lock"
+
+    def lease_holds(store_dir):
+        fd = os.open(lease_path(store_dir), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    async def main():
+        store_dir = Path(sys.argv[1]) / "cancelled-drain"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=str(store_dir),
+            config=AsyncClientConfig(encryption_enabled=True, store_sync_tokens=True),
+        )
+        client.restore_login(USER_ID, DEVICE_ID, "test-sdk-access")
+        database = client.store.database
+        assert not database.is_closed()
+        assert lease_holds(store_dir)
+
+        unwind_started = asyncio.Event()
+        provider_close_calls = []
+
+        async def slow_request(event, tx_id=None):
+            # Announce the moment cancellation starts to unwind, then resist
+            # for a long time like a real HTTP call releasing its response.
+            try:
+                await asyncio.sleep(3600)
+            finally:
+                unwind_started.set()
+                await asyncio.shield(asyncio.sleep(5))
+
+        client.request_room_key = slow_request
+
+        async def scripted_close():
+            provider_close_calls.append("close")
+            await asyncio.sleep(0)
+
+        client.close = scripted_close
+
+        recovery = get_recovery(client)
+        assert recovery is not None
+        recovery.request(
+            SimpleNamespace(event_id="$cancel-drain", session_id="cancel-drain"),
+            "!sdk:example.com",
+        )
+        await asyncio.sleep(0.05)
+
+        cleanup = asyncio.create_task(close_matrix_client(client))
+        # Cancel only once the request fake has begun unwinding: the cleanup
+        # is then provably parked inside the drain's gather, before any
+        # provider close.
+        await asyncio.wait_for(unwind_started.wait(), timeout=2)
+        cleanup.cancel()
+        cancelled = False
+        try:
+            await cleanup
+        except asyncio.CancelledError:
+            cancelled = True
+        evidence = {
+            "cancelled": cancelled,
+            "store_closed": database.is_closed(),
+            "lease_released": not lease_holds(store_dir),
+            "provider_close_calls": len(provider_close_calls),
+        }
+        assert cancelled
+        assert evidence["store_closed"]
+        assert evidence["lease_released"]
+        assert evidence["provider_close_calls"] == 0
+        print(json.dumps(evidence))
+
+    asyncio.run(main())
+"""
+
+
 def test_close_matrix_client_releases_store_and_lease(tmp_path: Path) -> None:
     """Client cleanup releases the ordinary crypto store database and lease.
 
@@ -894,6 +1431,7 @@ def test_close_matrix_client_releases_store_and_lease(tmp_path: Path) -> None:
     run_sdk(_CLOSE_HELPER_RELEASE, tmp_path)
     run_sdk(_CLOSE_HELPER_FAILED_HTTP_CLOSE, tmp_path)
     run_sdk(_CLOSE_HELPER_CANCELLATION, tmp_path)
+    run_sdk(_CLOSE_HELPER_CANCELLED_DURING_DRAIN, tmp_path)
 
 
 class _FailingCloseStoreDatabase:

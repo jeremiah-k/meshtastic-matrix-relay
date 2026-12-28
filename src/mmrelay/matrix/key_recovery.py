@@ -1,0 +1,513 @@
+"""Bounded, per-client recovery for undecryptable Megolm sessions.
+
+The decryption-failure callback used to await key-request HTTP inline: while
+one failed decryption waited on a to-device send, no later callback ran, and
+a burst of undecryptable events serialized behind it. This module owns that
+work instead: a scheduler bound to one Matrix client that admits at most
+``max_active`` concurrent key requests with at most ``max_waiting`` queued
+sessions, deduplicates per session against the SDK's own outstanding-request
+registry, and drains on client close before the crypto store is released.
+
+Recovery uses the SDK's ``request_room_key`` only. An SDK-pending request,
+including one left over from a previous process, is a deduplicated no-op:
+there is no wait, no manual resend, no expiry, and no mutation of SDK
+queues. A pending condition that persists is reported through a
+rate-limited sanitized diagnostic for operator investigation instead of an
+automatic replay. Logs carry event and room identifiers only — never
+session ids, keys, or message content.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib
+import logging
+import uuid
+import weakref
+from collections import OrderedDict
+from time import monotonic
+from typing import Any
+
+import aiohttp
+
+from mmrelay.constants.config import (
+    E2EE_KEY_REQUEST_BASE_DELAY,
+    E2EE_KEY_REQUEST_MAX_DELAY,
+)
+
+
+# Stub roots so the scheduler's except clauses classify exceptions the way
+# the real classes do: LocalProtocolError is a protocol-state error while the
+# transport errors are retryable failures, and neither is a subclass of the
+# other. Two distinct response kinds mirror the real SDK's shape.
+class _StubLocalProtocolError(Exception):
+    """Fallback for nio.exceptions.LocalProtocolError in test mode."""
+
+
+class _StubLocalTransportError(Exception):
+    """Fallback for nio.exceptions.LocalTransportError in test mode."""
+
+
+class _StubRemoteTransportError(Exception):
+    """Fallback for nio.exceptions.RemoteTransportError in test mode."""
+
+
+class _StubResponseBase:
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        for name, value in zip(("message", "status_code"), args, strict=False):
+            setattr(self, name, value)
+        for name, value in kwargs.items():
+            setattr(self, name, value)
+
+
+class _StubRoomKeyRequestResponse(_StubResponseBase):
+    """Fallback for nio.responses.RoomKeyRequestResponse in test mode."""
+
+
+class _StubRoomKeyRequestError(_StubResponseBase):
+    """Fallback for nio.responses.RoomKeyRequestError in test mode."""
+
+
+# The suite runs with a mocked ``nio`` module, so the response and exception
+# classes are resolved through a guarded import exactly like the facade does.
+# In-process the guarded import falls back to the stubs above; against the
+# installed provider these are the real classes.
+try:
+    _nio_exceptions = importlib.import_module("nio.exceptions")
+    _nio_responses = importlib.import_module("nio.responses")
+    LocalProtocolError = _nio_exceptions.LocalProtocolError
+    LocalTransportError = _nio_exceptions.LocalTransportError
+    RemoteTransportError = _nio_exceptions.RemoteTransportError
+    RoomKeyRequestResponse = _nio_responses.RoomKeyRequestResponse
+    RoomKeyRequestError = _nio_responses.RoomKeyRequestError
+except (ImportError, AttributeError):
+    LocalProtocolError = _StubLocalProtocolError
+    LocalTransportError = _StubLocalTransportError
+    RemoteTransportError = _StubRemoteTransportError
+    RoomKeyRequestResponse = _StubRoomKeyRequestResponse
+    RoomKeyRequestError = _StubRoomKeyRequestError
+
+
+# Transport failures and per-attempt timeouts are the only exceptions worth a
+# bounded retry; LocalProtocolError is classified separately because the
+# SDK raises it both for a benign duplicate and for unusable crypto state.
+# The transport classes are what the SDK would raise on its documented
+# transport path; the connection failure is what the real ``AsyncClient``
+# actually surfaces when a request's HTTP call drops (nio's ``_send``
+# re-raises it once the caller's retry limits are exhausted). Certificate
+# connection failures (``ClientConnectorSSLError`` /
+# ``ClientConnectorCertificateError``, via ``ClientSSLError`` ->
+# ``ClientConnectionError``) are inside this bounded transient set and
+# receive at most ``max_attempts`` attempts within the per-attempt bound;
+# broader ``aiohttp.ClientError`` failures outside the connection-error
+# class stay terminal.
+RECOVERY_TRANSIENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    LocalTransportError,
+    RemoteTransportError,
+    aiohttp.ClientConnectionError,
+    asyncio.TimeoutError,
+)
+
+# Request errors are terminal unless the status explicitly reports a
+# transient server-side condition; unknown or hostile bodies fail closed.
+_TRANSIENT_REQUEST_ERROR_STATUSES = frozenset({"M_LIMIT_EXCEEDED", "M_UNAVAILABLE"})
+
+# The SDK raises this exact message when a session already has an outstanding
+# key request (async_client.request_room_key); it is only treated as a benign
+# duplicate when the registry corroborates it.
+_DEDUP_MESSAGE = "A key sharing request is already sent out for this session id."
+
+# Number of decryption failures observed against one SDK-pending session
+# before a diagnostic is emitted, and the minimum interval between repeats.
+_PENDING_DIAGNOSTIC_THRESHOLD = 3
+_RATE_LIMIT_SECONDS = 300.0
+
+__all__ = [
+    "LocalProtocolError",
+    "MissingSessionRecovery",
+    "RECOVERY_TRANSIENT_EXCEPTIONS",
+    "RemoteTransportError",
+    "RoomKeyRequestError",
+    "RoomKeyRequestResponse",
+    "drain_missing_session_recovery",
+    "get_recovery",
+]
+
+
+class _RateLimiter:
+    """Minimum-interval gate for repeated operational warnings."""
+
+    def __init__(self, min_interval: float) -> None:
+        self._min_interval = min_interval
+        self._last_emit = float("-inf")
+
+    def allow(self) -> bool:
+        now = monotonic()
+        if now - self._last_emit >= self._min_interval:
+            self._last_emit = now
+            return True
+        return False
+
+
+class MissingSessionRecovery:
+    """Bounded, deduplicated scheduler for one client's missing-session key requests.
+
+    ``request()`` never awaits HTTP: it classifies the event synchronously and
+    either starts a background recovery task, queues it, drops it with a
+    rate-limited warning, or records it as a deduplicated no-op. Every
+    transmission goes through the originating client's ``request_room_key``
+    with at most ``max_attempts`` attempts per session, one transaction id
+    per session, and a per-attempt timeout. Nothing here mutates SDK queues
+    or promises decryption or redelivery.
+    """
+
+    def __init__(
+        self,
+        client: object,
+        logger: logging.Logger,
+        *,
+        max_active: int = 4,
+        max_waiting: int = 32,
+        max_attempts: int = 3,
+        attempt_timeout: float = 10.0,
+    ) -> None:
+        # The client is held weakly: the registry below keys schedulers
+        # weakly by the same client, so a scheduler that referenced its
+        # client strongly would keep its own registry entry alive forever.
+        self._client_ref: weakref.ReferenceType[Any] = weakref.ref(client)
+        self._logger = logger
+        self._max_active = max_active
+        self._max_waiting = max_waiting
+        self._max_attempts = max_attempts
+        self._attempt_timeout = attempt_timeout
+        self._active: dict[str, asyncio.Task[None]] = {}
+        self._waiting: OrderedDict[str, tuple[Any, str]] = OrderedDict()
+        self._pending_observations: dict[str, int] = {}
+        self._admitting = True
+        self._overflow_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
+        self._pending_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
+
+    def _client_object(self) -> Any:
+        """Return the bound client, or None once it has been collected."""
+        return self._client_ref()
+
+    def request(self, event: Any, room_id: str) -> None:
+        """Admit one decryption failure for bounded background recovery.
+
+        Synchronous and never awaiting: safe to call from the SDK's callback
+        dispatch. Sessions already being recovered, already queued, or
+        already pending in the SDK are deduplicated no-ops.
+        """
+        if not self._admitting:
+            self._logger.debug(
+                "Dropping key recovery for event %s: client is closing",
+                getattr(event, "event_id", None),
+            )
+            return
+        session_id = getattr(event, "session_id", None)
+        if not session_id:
+            self._logger.error(
+                "Cannot request keys for event %s: event has no session id",
+                getattr(event, "event_id", None),
+            )
+            return
+        if session_id in self._active or session_id in self._waiting:
+            self._logger.debug(
+                "Key recovery already scheduled for event %s", event.event_id
+            )
+            return
+        if session_id in self._sdk_pending_requests():
+            self._observe_pending(session_id, event, room_id)
+            return
+        client = self._client_object()
+        if client is None:
+            # The client was collected without a drain (no cleanup ran); the
+            # work dies with it, quietly.
+            self._logger.debug(
+                "Dropping key recovery for event %s: the client is gone",
+                event.event_id,
+            )
+            return
+        if not self._recovery_ready(client):
+            self._logger.error(
+                "Cannot request keys for event %s: "
+                "client has no usable logged-in E2EE identity",
+                event.event_id,
+            )
+            return
+        if len(self._active) >= self._max_active:
+            if len(self._waiting) >= self._max_waiting:
+                if self._overflow_limiter.allow():
+                    self._logger.warning(
+                        "Key recovery backlog full for room %r (event %s); "
+                        "dropping new decryption failures instead of "
+                        "queueing unbounded work",
+                        room_id,
+                        event.event_id,
+                    )
+                else:
+                    self._logger.debug(
+                        "Key recovery backlog full; dropped key recovery for "
+                        "event %s",
+                        event.event_id,
+                    )
+                return
+            self._waiting[session_id] = (event, room_id)
+            return
+        self._start(session_id, event, room_id)
+
+    async def drain(self) -> None:
+        """Stop admission, cancel in-flight recoveries, and wait for them to finish.
+
+        Queued sessions are dropped unstarted. Idempotent: a second drain of
+        an already-drained scheduler is a no-op.
+        """
+        self._admitting = False
+        tasks = list(self._active.values())
+        self._active.clear()
+        self._waiting.clear()
+        self._pending_observations.clear()
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _sdk_pending_requests(self) -> dict[str, Any]:
+        """Return the SDK's outstanding key-request registry, or an empty one."""
+        client = self._client_object()
+        if client is None:
+            return {}
+        requests = getattr(client, "outgoing_key_requests", None)
+        return requests if isinstance(requests, dict) else {}
+
+    def _recovery_ready(self, client: Any) -> bool:
+        """Require a logged-in client with an identity and loaded SDK crypto."""
+        if not getattr(client, "user_id", None):
+            return False
+        if not getattr(client, "device_id", None):
+            return False
+        if not getattr(client, "logged_in", True):
+            return False
+        if getattr(client, "olm", None) is None:
+            return False
+        return True
+
+    def _observe_pending(self, session_id: str, event: Any, room_id: str) -> None:
+        """Record a dedup no-op against an SDK-pending session.
+
+        No wait, resend, expiry, or queue mutation. Once the condition
+        persists across enough observations, emit one rate-limited
+        sanitized diagnostic for operator investigation.
+        """
+        count = self._pending_observations.get(session_id, 0) + 1
+        self._pending_observations[session_id] = count
+        self._logger.debug(
+            "Key request for event %s is already pending in the SDK; not resending",
+            event.event_id,
+        )
+        if count >= _PENDING_DIAGNOSTIC_THRESHOLD and self._pending_limiter.allow():
+            self._logger.warning(
+                "Key requests for a session in room %r remain outstanding after "
+                "%d undecryptable events (event %s); no automatic replay is "
+                "attempted; investigate the client's key-sharing state",
+                room_id,
+                count,
+                event.event_id,
+            )
+
+    def _start(self, session_id: str, event: Any, room_id: str) -> None:
+        task = asyncio.create_task(self._recover(session_id, event, room_id))
+        self._active[session_id] = task
+
+    def _finish(self, session_id: str) -> None:
+        """Release the session's slot and start queued work in arrival order."""
+        self._active.pop(session_id, None)
+        if not self._admitting:
+            return
+        while self._waiting and len(self._active) < self._max_active:
+            next_session, (next_event, next_room) = self._waiting.popitem(last=False)
+            self._start(next_session, next_event, next_room)
+
+    def _is_benign_duplicate(self, session_id: str, exc: BaseException) -> bool:
+        """Treat the SDK's duplicate raise as benign only when corroborated."""
+        return str(exc) == _DEDUP_MESSAGE and session_id in self._sdk_pending_requests()
+
+    async def _recover(self, session_id: str, event: Any, room_id: str) -> None:
+        """Run the bounded attempt loop for one session with one transaction id."""
+        client = self._client_object()
+        if client is None:
+            # The client was collected mid-flight; drop the work quietly.
+            self._logger.debug(
+                "Dropping key recovery for event %s: the client is gone",
+                event.event_id,
+            )
+            return
+        tx_id = str(uuid.uuid4())
+        try:
+            for attempt in range(self._max_attempts):
+                is_last_attempt = attempt >= self._max_attempts - 1
+                try:
+                    response = await asyncio.wait_for(
+                        client.request_room_key(event, tx_id=tx_id),
+                        timeout=self._attempt_timeout,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except LocalProtocolError as exc:
+                    if self._is_benign_duplicate(session_id, exc):
+                        self._logger.info(
+                            "Key request for event %s is already pending in the "
+                            "SDK; no duplicate sent",
+                            event.event_id,
+                        )
+                    else:
+                        self._logger.error(
+                            "Key request for event %s stopped: %s",
+                            event.event_id,
+                            type(exc).__name__,
+                        )
+                    return
+                except RECOVERY_TRANSIENT_EXCEPTIONS as exc:
+                    if is_last_attempt:
+                        # The exception type name only: SDK exception messages
+                        # can carry server-controlled response text, and a
+                        # traceback would put it in the log.
+                        self._logger.error(
+                            "Key request for event %s failed after %d attempts (%s)",
+                            event.event_id,
+                            self._max_attempts,
+                            type(exc).__name__,
+                        )
+                        return
+                    self._logger.warning(
+                        "Key request attempt %d for event %s failed transiently "
+                        "(%s); retrying",
+                        attempt + 1,
+                        event.event_id,
+                        type(exc).__name__,
+                    )
+                except Exception as exc:
+                    # Anything else escaping the SDK is terminal for this
+                    # session; the slot frees and the loop never retries. The
+                    # type name only — never the exception text or a traceback.
+                    self._logger.error(
+                        "Key request for event %s failed unexpectedly (%s)",
+                        event.event_id,
+                        type(exc).__name__,
+                    )
+                    return
+                else:
+                    if isinstance(response, RoomKeyRequestResponse):
+                        self._logger.info(
+                            "Requested keys for failed decryption of event %s "
+                            "(attempt %d/%d)",
+                            event.event_id,
+                            attempt + 1,
+                            self._max_attempts,
+                        )
+                        return
+                    if isinstance(response, RoomKeyRequestError):
+                        status = getattr(response, "status_code", None)
+                        if status in _TRANSIENT_REQUEST_ERROR_STATUSES:
+                            if is_last_attempt:
+                                self._logger.error(
+                                    "Key request for event %s failed after %d "
+                                    "attempts (last status %s)",
+                                    event.event_id,
+                                    self._max_attempts,
+                                    status,
+                                )
+                                return
+                            self._logger.warning(
+                                "Key request attempt %d for event %s was "
+                                "limited or deferred (status %s); retrying",
+                                attempt + 1,
+                                event.event_id,
+                                status,
+                            )
+                        else:
+                            self._logger.error(
+                                "Key request for event %s stopped with terminal "
+                                "status %s",
+                                event.event_id,
+                                status,
+                            )
+                            return
+                    else:
+                        response_type = type(response).__name__
+                        if is_last_attempt:
+                            self._logger.error(
+                                "Key request for event %s returned unexpected "
+                                "response type %s after %d attempts",
+                                event.event_id,
+                                response_type,
+                                self._max_attempts,
+                            )
+                            return
+                        self._logger.warning(
+                            "Unexpected key request response type %s for event "
+                            "%s (attempt %d/%d)",
+                            response_type,
+                            event.event_id,
+                            attempt + 1,
+                            self._max_attempts,
+                        )
+                if not is_last_attempt:
+                    await asyncio.sleep(
+                        min(
+                            E2EE_KEY_REQUEST_BASE_DELAY * (2.0**attempt),
+                            E2EE_KEY_REQUEST_MAX_DELAY,
+                        )
+                    )
+        except asyncio.CancelledError:
+            raise
+        finally:
+            self._finish(session_id)
+
+
+_recoveries: "weakref.WeakKeyDictionary[object, MissingSessionRecovery]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_recovery(
+    client: object, logger: logging.Logger | None = None
+) -> MissingSessionRecovery | None:
+    """Return the recovery scheduler bound to this client, creating it on first use.
+
+    The scheduler is keyed by the client object itself, so a replacement
+    client gets its own scheduler and a retired client's scheduler stays
+    reachable for the cleanup drain until the client is garbage collected.
+    """
+    if client is None:
+        return None
+    try:
+        # The lookup and the assignment both touch weak references: a client
+        # that cannot be weak-referenced raises TypeError from either, and is
+        # refused rather than leaked or crashed into.
+        recovery = _recoveries.get(client)
+        if recovery is None:
+            recovery = MissingSessionRecovery(
+                client, logger or logging.getLogger(__name__)
+            )
+            _recoveries[client] = recovery
+    except TypeError:
+        return None
+    return recovery
+
+
+async def drain_missing_session_recovery(client: object) -> None:
+    """Stop and drain the key recovery bound to this client, if any.
+
+    Called by the client cleanup before the provider close and the crypto
+    store release. A client without a registered recovery drains nothing.
+    """
+    if client is None:
+        return
+    try:
+        recovery = _recoveries.get(client)
+    except TypeError:
+        # A client that cannot be weak-referenced was never registered.
+        return
+    if recovery is not None:
+        await recovery.drain()
