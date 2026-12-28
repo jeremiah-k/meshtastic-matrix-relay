@@ -15,7 +15,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
-from nio import RoomGetStateResponse
+from nio import RoomGetStateResponse, RoomSendError, RoomSendResponse
 
 from mmrelay.matrix_utils import _dispatch_unmapped_room_message
 from mmrelay.meshtastic_cli_executor import CliCommandError, CliCommandResult
@@ -25,6 +25,16 @@ from mmrelay.plugins.meshtastic_cli_plugin import Plugin, _join_execution
 ADMIN_ROOM = "!admin:matrix.org"
 ADMIN_SENDER = "@alice:matrix.org"
 REMOTE_NODE_ID = "!a4bf9d0c"
+
+
+def _send_response(room_id: str, status: int = 200) -> RoomSendResponse:
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def _accepted_send(room_id: str, *_args: Any, **_kwargs: Any) -> RoomSendResponse:
+    return _send_response(room_id)
 
 
 @pytest.fixture(autouse=True)
@@ -50,7 +60,7 @@ def matrix_state_client():
 def _plugin(**config: Any) -> Plugin:
     plugin = Plugin()
     plugin.config = {"active": True, **config}
-    plugin.send_matrix_message = AsyncMock()  # type: ignore[method-assign]
+    plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)  # type: ignore[method-assign]
     plugin.send_matrix_reaction = AsyncMock()  # type: ignore[method-assign]
     return plugin
 
@@ -382,6 +392,82 @@ async def test_failed_command_replies_with_output() -> None:
     assert "exit code 1" in message
     assert "ERROR: no admin" in message
     assert "❌" in _reactions(plugin)
+
+
+async def test_reply_accepted_delivers_output_without_delivery_warning() -> None:
+    plugin = _plugin(admin_room=ADMIN_ROOM)
+    plugin.logger = MagicMock()
+    plugin._execute = MagicMock(  # type: ignore[method-assign]
+        return_value=CliCommandResult(exit_code=0, output="lora.region: 4")
+    )
+    assert await _call(
+        plugin,
+        _room(users={ADMIN_SENDER: 100}),
+        f"!meshtastic --dest {REMOTE_NODE_ID} --get lora.region",
+    )
+    assert "lora.region: 4" in _last_message(plugin)
+    assert "✅" in _reactions(plugin)
+    assert "not delivered" not in repr(plugin.logger.method_calls)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        RoomSendError(message="denied", status_code="M_FORBIDDEN"),
+        _send_response(ADMIN_ROOM, status=503),
+        _send_response("!other:matrix.org", status=200),
+    ],
+)
+async def test_reply_unaccepted_keeps_status_reaction_without_disclosure(
+    response: Any,
+) -> None:
+    plugin = _plugin(admin_room=ADMIN_ROOM)
+    plugin.logger = MagicMock()
+    output = "secret-output-value"
+    plugin._execute = MagicMock(  # type: ignore[method-assign]
+        return_value=CliCommandResult(exit_code=7, output=output)
+    )
+    command = (
+        f"!meshtastic --dest {REMOTE_NODE_ID} "
+        "--ch-set-url https://example/?psk=secret-token"
+    )
+    plugin.send_matrix_message = AsyncMock(return_value=response)  # type: ignore[method-assign]
+    assert await _call(plugin, _room(users={ADMIN_SENDER: 100}), command)
+    plugin._execute.assert_called_once()  # type: ignore[attr-defined]
+    assert "❌" in _reactions(plugin)
+    assert "not delivered" in repr(plugin.logger.method_calls)
+    logged = repr(plugin.logger.method_calls)
+    assert output not in logged
+    assert "secret-token" not in logged
+    assert "https://example" not in logged
+    assert ADMIN_ROOM not in logged
+    assert "denied" not in logged
+
+
+async def test_reply_exception_consumes_event_without_disclosure() -> None:
+    plugin = _plugin(admin_room=ADMIN_ROOM)
+    plugin.logger = MagicMock()
+    output = "secret-output-value"
+    plugin._execute = MagicMock(  # type: ignore[method-assign]
+        return_value=CliCommandResult(exit_code=0, output=output)
+    )
+    command = (
+        f"!meshtastic --dest {REMOTE_NODE_ID} "
+        "--ch-set-url https://example/?psk=secret-token"
+    )
+    plugin.send_matrix_message = AsyncMock(  # type: ignore[method-assign]
+        side_effect=RuntimeError(f"raw-exception {output} {ADMIN_ROOM}")
+    )
+    assert await _call(plugin, _room(users={ADMIN_SENDER: 100}), command)
+    plugin._execute.assert_called_once()  # type: ignore[attr-defined]
+    assert "✅" in _reactions(plugin)
+    logged = repr(plugin.logger.method_calls)
+    assert "not delivered" in logged
+    assert output not in logged
+    assert "secret-token" not in logged
+    assert "raw-exception" not in logged
+    assert ADMIN_ROOM not in logged
 
 
 async def test_secret_args_are_not_logged_and_remote_output_is_plain_text() -> None:
