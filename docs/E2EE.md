@@ -122,10 +122,11 @@ stream on key-request HTTP:
 
 - At most four key requests run concurrently; at most 32 sessions wait in the
   queue, and overflow is dropped with a rate-limited warning.
-- Each session gets at most three attempts, about ten seconds each, with
+- Each recovery run gets at most three attempts, about ten seconds each, with
   transient transport failures retried inside that budget under one
-  transaction id per session.
-- Requests are deduplicated per session against the SDK's own
+  transaction id per run; a later decryption failure starts a fresh run with
+  a fresh transaction id.
+- Requests are deduplicated per room and session against the SDK's own
   outstanding-request registry. A request already pending — including one
   left over from a previous process — is a no-op: MMRelay does not wait on
   it, resend it, expire it, or mutate SDK queues. A session that stays
@@ -532,11 +533,12 @@ is stopped; the log names the honored delay.
   keeps retrying on the server's stated cadence and does not remove
   credentials.
 - Readiness note: MMRelay's ready file reports startup and queue health, not
-  live Matrix reachability. A homeserver that fails from the first poll can
-  delay readiness — commonly by about one cooldown, longer if every attempt
-  fails instantly — and once published, later poll failures do not revoke it.
-  Monitor Matrix polling separately if your supervision depends on the ready
-  file.
+  live Matrix reachability. Transient sync-poll failures — including a 429
+  cooldown — do not delay readiness once startup and queue prerequisites
+  complete: the ready file is published before the first cooldown wait, and
+  once published, later poll failures do not revoke it. Shutdown and
+  non-transient startup failures still gate publication. Monitor Matrix
+  polling separately if your supervision depends on the ready file.
 
 ### "Encrypted by a device not verified by its owner" in Element
 
