@@ -776,11 +776,13 @@ def reset_matrix_utils_globals_state():
     mmrelay.matrix_utils.matrix_rooms = None
     mmrelay.matrix_utils.bot_user_id = None
 
-    yield
-
-    # Restore original values (including Nones) to avoid state leakage
-    for attr_name, original_value in original_values.items():
-        setattr(mmrelay.matrix_utils, attr_name, original_value)
+    try:
+        yield
+    finally:
+        # Restore original values (including Nones) to avoid state leakage,
+        # on both normal and exceptional exits.
+        for attr_name, original_value in original_values.items():
+            setattr(mmrelay.matrix_utils, attr_name, original_value)
 
 
 @pytest.fixture
