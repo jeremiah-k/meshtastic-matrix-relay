@@ -17,6 +17,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
 from nio import RoomGetStateEventError, RoomSendError, RoomSendResponse
 
 # Add src to path for imports
@@ -26,6 +27,8 @@ import mmrelay.matrix_utils
 from mmrelay.matrix_utils import ImageUploadError
 from mmrelay.plugins.map_plugin import Plugin
 from tests.constants import TEST_LAT_SF, TEST_LON_SF
+
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
 
 
 def _confirm_plaintext(client, room_id):
