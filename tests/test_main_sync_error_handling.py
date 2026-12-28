@@ -18,6 +18,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 from aiohttp import ClientError
+from nio import SyncError
 
 from mmrelay.constants.network import CONNECTION_TYPE_SERIAL
 from mmrelay.main import _wait_for_startup_drain_completion, main
@@ -392,8 +393,12 @@ def test_returned_sync_error_surfaces_to_supervisor_without_tight_poll() -> None
         shorten_waits_to=0.05,
     )
 
-    # Exactly one response callback is registered for SyncError polls.
+    # Exactly one response callback is registered, filtered to SyncError:
+    # nio dispatches only returned SyncError responses through that filter,
+    # so a wrong filter in main() would silence every poll failure and the
+    # registration count alone would never catch it.
     assert len(result["registered"]) == 1
+    assert result["registered"][0][1] is SyncError
 
     # The supervisor waits out a cooldown between the failed poll and the
     # next poll; the failed poll never produces an immediate second poll.
@@ -543,8 +548,10 @@ def test_response_callback_registered_once_across_loop_restarts() -> None:
         shorten_waits_to=0.05,
     )
 
-    # One registration despite two failed polls across two loop iterations.
+    # One registration despite two failed polls across two loop iterations,
+    # and that registration carries the SyncError filter main() must pass.
     assert len(result["registered"]) == 1
+    assert result["registered"][0][1] is SyncError
 
     timeline = result["timeline"]
     # Both error rounds surface through the callback and cool down, and both
