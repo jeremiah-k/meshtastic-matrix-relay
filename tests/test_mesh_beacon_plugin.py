@@ -931,6 +931,101 @@ async def test_tx_id_is_opaque_and_logs_omit_payload(
     assert "private message" not in logged
 
 
+@pytest.mark.asyncio
+async def test_dispatch_sends_only_the_id_this_callback_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interleaved failed save never makes an earlier callback send an unsaved id.
+
+    Packet A saves tx1 and begins dispatching. Before its dispatch loop
+    runs, packet B and a second packet A replace the pending id twice, and
+    both of their saves fail, so neither id becomes durable. The first
+    callback must skip the room instead of sending an unsaved id, and a
+    later packet must reuse the still-pending id once a save succeeds.
+    """
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    save_calls: list[int] = []
+
+    def scripted_set_node_data(
+        _key: str, _value: Any, raise_on_error: bool = True
+    ) -> bool:
+        save_calls.append(1)
+        if len(save_calls) == 1:
+            return True
+        raise RuntimeError("save failed on purpose")
+
+    plugin.set_node_data = scripted_set_node_data
+
+    # The suite's autouse mock runs to_thread inline, so the callback has no
+    # await between its save and its dispatch loop. One yielding wrapper
+    # around the save re-opens the scheduler window: the interleaved
+    # packets run to completion while the first callback sits between its
+    # successful save and its dispatch.
+    original_persist = plugin._persist_history
+
+    async def persist_then_yield() -> bool:
+        saved = await original_persist()
+        # Two yields: the first parks this callback behind the scheduler
+        # pass that runs the interleaved packets, the second behind their
+        # own resumptions, so dispatch sees the replaced pending ids.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return saved
+
+    plugin._persist_history = persist_then_yield
+
+    beacon_a = _FakeBeacon(message="offer A", psk=b"psk-a")
+    beacon_b = _FakeBeacon(message="offer B", psk=b"psk-b")
+
+    first = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    )
+    # One scheduler pass: the first callback stores packet A, saves its id,
+    # and parks on the wrapper's yield before dispatching.
+    await asyncio.sleep(0)
+    record = plugin._received_beacons[0]
+    saved_tx = record.pending_announcements["!mesh:example"]
+    assert re.fullmatch(r"mmrelay-beacon-[0-9a-f]{32}", saved_tx)
+
+    # Now the interleaved packets replace the pending id twice while the
+    # first callback is still parked between save and dispatch.
+    second = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_b), None, "Alice", None)
+    )
+    third = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    )
+    await asyncio.wait_for(asyncio.gather(first, second, third), timeout=5)
+
+    unsaved_tx = record.pending_announcements["!mesh:example"]
+    assert unsaved_tx != saved_tx
+    # The first callback dispatched nothing: the latest pending id is the
+    # later callback's, and that id never survived a save.
+    assert plugin.send_matrix_message.await_count == 0
+    # Both interleaved callbacks reported their failed saves.
+    skipped = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if "saved state could not be updated" in str(call)
+    ]
+    assert len(skipped) == 2
+
+    # A later packet with a successful save dispatches the still-pending id.
+    plugin.set_node_data = MagicMock(return_value=True)
+    await plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    assert plugin.send_matrix_message.await_count == 1
+    assert plugin.send_matrix_message.call_args.kwargs["transaction_id"] == unsaved_tx
+
+
 def test_dismissal_and_clear_drop_pending_announcements() -> None:
     record = _record()
     record.pending_announcements = {

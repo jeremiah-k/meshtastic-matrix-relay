@@ -686,6 +686,7 @@ class Plugin(BasePlugin):
                 )
 
         stale = False
+        persisted_pending: dict[str, str] = {}
         if announce_is_valid and announce:
             with self._history_lock:
                 stale = not self._is_current_offer(record, offer_payload)
@@ -704,6 +705,11 @@ class Plugin(BasePlugin):
                             record.pending_announcements.setdefault(
                                 room_id, _new_announcement_tx_id()
                             )
+                    # Snapshot under the same lock that built it, before the
+                    # save below: dispatch may only send ids this callback's
+                    # own successful save covered, never an id a concurrent
+                    # callback later replaced or failed to persist.
+                    persisted_pending = dict(record.pending_announcements)
 
         saved = await self._persist_history()
         if not announce_is_valid or not announce or not rooms:
@@ -735,7 +741,13 @@ class Plugin(BasePlugin):
                     transaction_id = _new_announcement_tx_id()
                 else:
                     pending_tx_id = record.pending_announcements.get(room_id)
-                    if pending_tx_id is None:
+                    if pending_tx_id is None or pending_tx_id != persisted_pending.get(
+                        room_id
+                    ):
+                        # The id is no longer the one this callback saved:
+                        # a later callback replaced it or failed to persist
+                        # it. Skip the room; it stays pending for a later
+                        # packet, as after a failed save.
                         continue
                     transaction_id = pending_tx_id
             try:
