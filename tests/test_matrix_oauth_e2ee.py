@@ -368,7 +368,7 @@ def _fabricated_oauth_session() -> Any:
 async def _run_self_sign_device(
     tmp_path: Any,
     cross_signing: AsyncMock,
-) -> tuple[AsyncMock, _FakeStoreDatabase]:
+) -> tuple[Any, AsyncMock, _FakeStoreDatabase]:
     from types import SimpleNamespace
 
     from mmrelay.matrix.oauth_e2ee import self_sign_device
