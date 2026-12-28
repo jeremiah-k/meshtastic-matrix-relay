@@ -645,3 +645,135 @@ async def test_connect_matrix_failure_does_not_publish_partial_shared_state(
     assert matrix_utils_module.matrix_rooms == existing_config["matrix_rooms"]
     assert matrix_utils_module.matrix_client is None
     mock_client.close.assert_awaited_once()
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _client_with_store_database() -> tuple[MagicMock, _FakeStoreDatabase]:
+    """Build a mock Matrix client carrying a recorder store database."""
+    client = MagicMock()
+    client.rooms = {}
+    client.should_upload_keys = False
+    client.close = AsyncMock()
+    client.get_displayname = AsyncMock(return_value=SimpleNamespace(displayname="Bot"))
+    database = _FakeStoreDatabase()
+    client.store = SimpleNamespace(database=database)
+    return client, database
+
+
+_FAILED_CONNECT_CONFIG = {
+    "matrix": {
+        "homeserver": "https://example.org",
+        "access_token": "token",
+        "bot_user_id": "@bot:example.org",
+    },
+    "matrix_rooms": [{"id": "!room:example", "meshtastic_channel": 0}],
+}
+
+
+@pytest.mark.asyncio
+async def test_failed_connect_closes_crypto_store():
+    """Failed connect cleanup closes the crypto store database and leaves no retired client published."""
+    mock_client, database = _client_with_store_database()
+    mock_client.sync = AsyncMock(side_effect=RuntimeError("sync failed"))
+
+    with (
+        patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),
+        patch(
+            "mmrelay.matrix_utils._resolve_and_load_credentials",
+            AsyncMock(
+                return_value=matrix_utils_module.MatrixAuthInfo(
+                    homeserver="https://example.org",
+                    access_token="token",
+                    user_id="@bot:example.org",
+                    device_id=None,
+                    credentials=None,
+                    credentials_path=None,
+                )
+            ),
+        ),
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(False, None)),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            lambda **_kwargs: mock_client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._perform_matrix_login",
+            AsyncMock(return_value=None),
+        ),
+        patch("mmrelay.matrix_utils.logger"),
+        patch("mmrelay.matrix_utils.matrix_client", None),
+    ):
+        with pytest.raises(RuntimeError, match="sync failed"):
+            await connect_matrix(_FAILED_CONNECT_CONFIG)
+
+        assert database.closed
+        assert mock_client.close.await_count == 1
+        assert matrix_utils_module.matrix_client is None
+
+
+@pytest.mark.asyncio
+async def test_failed_connect_store_close_keeps_published_replacement():
+    """A client published while connect cleanup runs must survive the retired client's teardown."""
+    replacement = SimpleNamespace(name="replacement-client")
+    mock_client, database = _client_with_store_database()
+
+    async def publish_replacement_then_fail(**_kwargs):
+        matrix_utils_module.matrix_client = replacement
+        raise RuntimeError("sync failed")
+
+    mock_client.sync = publish_replacement_then_fail
+
+    with (
+        patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),
+        patch(
+            "mmrelay.matrix_utils._resolve_and_load_credentials",
+            AsyncMock(
+                return_value=matrix_utils_module.MatrixAuthInfo(
+                    homeserver="https://example.org",
+                    access_token="token",
+                    user_id="@bot:example.org",
+                    device_id=None,
+                    credentials=None,
+                    credentials_path=None,
+                )
+            ),
+        ),
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(False, None)),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            lambda **_kwargs: mock_client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._perform_matrix_login",
+            AsyncMock(return_value=None),
+        ),
+        patch("mmrelay.matrix_utils.logger"),
+        patch("mmrelay.matrix_utils.matrix_client", None),
+    ):
+        with pytest.raises(RuntimeError, match="sync failed"):
+            await connect_matrix(_FAILED_CONNECT_CONFIG)
+
+        assert database.closed
+        assert matrix_utils_module.matrix_client is replacement

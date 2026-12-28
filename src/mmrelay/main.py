@@ -60,6 +60,7 @@ from mmrelay.constants.network import (
 from mmrelay.constants.queue import DEFAULT_MESSAGE_DELAY
 from mmrelay.db_utils import initialize_database, wipe_message_map
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.client_lifecycle import close_matrix_client
 from mmrelay.matrix.sync_failure import SyncPollFailed, cooldown_seconds, on_sync_error
 from mmrelay.matrix_utils import InviteMemberEvent  # type: ignore[attr-defined]
 from mmrelay.matrix_utils import (
@@ -601,14 +602,15 @@ async def main(config: dict[str, Any]) -> None:
 
     async def _close_matrix_client_best_effort(*, context: str) -> None:
         """
-        Close the Matrix client without aborting remaining shutdown work.
+        Close the Matrix client and release its crypto store without aborting remaining shutdown work.
         """
         if matrix_client is None:
             return
         matrix_logger.info("Closing Matrix client...")
         try:
             await asyncio.wait_for(
-                matrix_client.close(), timeout=MATRIX_CLIENT_CLOSE_TIMEOUT_SECS
+                close_matrix_client(matrix_client, matrix_logger),
+                timeout=MATRIX_CLIENT_CLOSE_TIMEOUT_SECS,
             )
         except asyncio.TimeoutError:
             matrix_logger.error(

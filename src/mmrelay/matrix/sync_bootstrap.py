@@ -34,6 +34,7 @@ from mmrelay.matrix.auth_input import (
     normalize_homeserver,
     normalize_username,
 )
+from mmrelay.matrix.client_lifecycle import close_matrix_client
 from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 from mmrelay.paths import E2EENotSupportedError
 
@@ -664,7 +665,7 @@ async def login_matrix_bot(
                 f"Server discovery error: {e}, using original URL: {homeserver}"
             )
         finally:
-            await temp_client.close()
+            await close_matrix_client(temp_client, facade.logger)
 
         if not username:
             username = facade.input(
@@ -925,7 +926,7 @@ async def login_matrix_bot(
             facade.logger.error(
                 "This may indicate network connectivity issues or a slow Matrix server"
             )
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
         except TypeError as e:
             if "'>=' not supported between instances of 'str' and 'int'" in str(e):
@@ -947,7 +948,7 @@ async def login_matrix_bot(
                 )
             else:
                 facade.logger.exception("Type error during login")
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
         except Exception as e:
             error_type = type(e).__name__
@@ -991,7 +992,7 @@ async def login_matrix_bot(
             else:
                 facade.logger.error("Unexpected error during login.")
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
 
         access_token = getattr(response, "access_token", None)
@@ -1050,7 +1051,7 @@ async def login_matrix_bot(
             )
             if not credentials_path:
                 facade.logger.error("Could not resolve credentials save path")
-                await client.close()
+                await close_matrix_client(client, facade.logger)
                 return False
             await asyncio.to_thread(
                 facade.save_credentials, credentials, credentials_path=credentials_path
@@ -1067,7 +1068,7 @@ async def login_matrix_bot(
                     )
                 except asyncio.CancelledError:
                     try:
-                        await client.close()
+                        await close_matrix_client(client, facade.logger)
                     except Exception as exc:  # noqa: BLE001 - cleanup boundary
                         facade.logger.debug(
                             "Failed to close Matrix client after cancellation: %s",
@@ -1080,7 +1081,7 @@ async def login_matrix_bot(
                 facade.logger.info("Logging out other sessions...")
                 facade.logger.warning("Logout others not yet implemented")
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return True
         else:
             status_code = getattr(response, "status_code", None)
@@ -1163,21 +1164,19 @@ async def login_matrix_bot(
                     "This may indicate a matrix-nio library issue or server problem."
                 )
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
 
     except LoginInputError as exc:
         print(f"Authentication failed: {exc}")
         if client is not None:
-            await client.close()
+            await close_matrix_client(client, facade.logger)
         return False
     except facade.LOGIN_EXCEPTIONS:
         facade.logger.exception("Error during login")
         try:
             if client is not None:
-                maybe_coro = client.close()
-                if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
+                await close_matrix_client(client, facade.logger)
         except (OSError, RuntimeError, ConnectionError) as cleanup_e:
             facade.logger.debug(f"Ignoring error during client cleanup: {cleanup_e}")
         return False

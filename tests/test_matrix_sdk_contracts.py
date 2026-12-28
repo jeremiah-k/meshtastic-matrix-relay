@@ -706,3 +706,286 @@ def test_real_sdk_room_send_connection_error_raises_raw_class(tmp_path: Path) ->
     assert evidence["not_nio_transport"] is True
     assert evidence["accepted_event_id"] == "$sdk-connection-retry"
     assert evidence["http_calls"] == 2
+
+
+_CLOSE_HELPER_RELEASE = """
+    import asyncio
+    import fcntl
+    import inspect
+    import json
+    import os
+    import sys
+    from pathlib import Path
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_lifecycle import close_matrix_client, close_matrix_store
+    from nio import AsyncClient, AsyncClientConfig
+
+    USER_ID = "@relay:example.com"
+    DEVICE_ID = "SDK-DEVICE"
+
+    def lease_path(store_dir):
+        return str(store_dir / (USER_ID + "_" + DEVICE_ID + ".db")) + ".ingest.lock"
+
+    def lease_holds(store_dir):
+        fd = os.open(lease_path(store_dir), os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)
+
+    def open_client(store_dir):
+        store_dir.mkdir(parents=True, exist_ok=True)
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=str(store_dir),
+            config=AsyncClientConfig(encryption_enabled=True, store_sync_tokens=True),
+        )
+        client.restore_login(USER_ID, DEVICE_ID, "test-sdk-access")
+        return client
+
+    async def main():
+        root = Path(sys.argv[1])
+        store_dir = root / "ordinary"
+        client = open_client(store_dir)
+        store = client.store
+        assert store is not None
+        database = store.database
+        # Contract the close helper relies on: the ordinary store database is
+        # a peewee SqliteDatabase released through a sync close() and
+        # is_closed(), with no separate stop step. A future SDK that adds a
+        # stop step to the ordinary database trips here instead of the helper
+        # silently skipping it.
+        assert callable(database.close)
+        assert not inspect.iscoroutinefunction(database.close)
+        assert callable(database.is_closed)
+        assert not inspect.iscoroutinefunction(database.is_closed)
+        assert not hasattr(database, "stop")
+        assert not database.is_closed()
+        assert lease_holds(store_dir)
+        identity = client.olm.account.identity_keys
+        client.store.save_sync_token("sdk-cleanup-cursor")
+        await close_matrix_client(client)
+        assert client.client_session is None
+        assert database.is_closed()
+        assert not lease_holds(store_dir)
+
+        reopened = open_client(store_dir)
+        assert reopened.olm.account.identity_keys == identity
+        assert reopened.loaded_sync_token == "sdk-cleanup-cursor"
+        reopened_database = reopened.store.database
+        assert reopened_database is not database
+        await close_matrix_client(reopened)
+        assert reopened_database.is_closed()
+
+        # A late duplicate close of the retired client must not touch a
+        # replacement client opened on the same store.
+        replacement = open_client(store_dir)
+        close_matrix_store(client)
+        assert not replacement.store.database.is_closed()
+        await close_matrix_client(replacement)
+        assert replacement.store.database.is_closed()
+
+        # Supported plaintext deployments keep no store; the helper is a no-op.
+        plaintext = AsyncClient(
+            "https://matrix.example.com",
+            config=AsyncClientConfig(encryption_enabled=False),
+        )
+        plaintext.restore_login(USER_ID, DEVICE_ID, "test-sdk-access")
+        assert plaintext.store is None
+        await close_matrix_client(plaintext)
+        assert plaintext.store is None
+        print(json.dumps({"released": True, "identity": "preserved"}))
+
+    asyncio.run(main())
+"""
+
+_CLOSE_HELPER_FAILED_HTTP_CLOSE = """
+    import asyncio
+    import json
+    import sys
+    from pathlib import Path
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from nio import AsyncClient, AsyncClientConfig
+
+    async def main():
+        store_dir = Path(sys.argv[1]) / "failed-close"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=str(store_dir),
+            config=AsyncClientConfig(encryption_enabled=True, store_sync_tokens=True),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        async def failing_close():
+            raise RuntimeError("provider close failed")
+
+        client.close = failing_close
+        raised = None
+        try:
+            await close_matrix_client(client)
+        except RuntimeError as exc:
+            raised = exc
+        assert isinstance(raised, RuntimeError)
+        assert client.store.database.is_closed()
+        print(json.dumps({"raised": "RuntimeError", "store": "closed"}))
+
+    asyncio.run(main())
+"""
+
+_CLOSE_HELPER_CANCELLATION = """
+    import asyncio
+    import json
+    import sys
+    from pathlib import Path
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from nio import AsyncClient, AsyncClientConfig
+
+    async def main():
+        store_dir = Path(sys.argv[1]) / "cancelled"
+        store_dir.mkdir(parents=True, exist_ok=True)
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=str(store_dir),
+            config=AsyncClientConfig(encryption_enabled=True, store_sync_tokens=True),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        async def hanging_close():
+            await asyncio.Future()
+
+        client.close = hanging_close
+        task = asyncio.create_task(close_matrix_client(client))
+        await asyncio.sleep(0)
+        task.cancel()
+        cancelled = False
+        try:
+            await task
+        except asyncio.CancelledError:
+            cancelled = True
+        assert cancelled
+        assert client.store.database.is_closed()
+        print(json.dumps({"cancelled": True, "store": "closed"}))
+
+    asyncio.run(main())
+"""
+
+
+def test_close_matrix_client_releases_store_and_lease(tmp_path: Path) -> None:
+    """Client cleanup releases the ordinary crypto store database and lease.
+
+    Against the real SDK with a disposable SQLite store: the database is
+    closed and the lease released independently of the HTTP close outcome,
+    an immediate reopen preserves the identity and cursor, a healthy
+    plaintext client without a store is tolerated, a failed provider close
+    still closes the store, cancellation propagates while the store still
+    closes, and a late close of a retired client leaves a replacement
+    client's database untouched.
+    """
+    run_sdk(_CLOSE_HELPER_RELEASE, tmp_path)
+    run_sdk(_CLOSE_HELPER_FAILED_HTTP_CLOSE, tmp_path)
+    run_sdk(_CLOSE_HELPER_CANCELLATION, tmp_path)
+
+
+class _FailingCloseStoreDatabase:
+    """Store database whose close() always fails, for the never-mask contract."""
+
+    def __init__(self) -> None:
+        self.close_calls = 0
+
+    def is_closed(self) -> bool:
+        return False
+
+    def close(self) -> None:
+        self.close_calls += 1
+        raise RuntimeError("store close failed")
+
+
+def test_close_matrix_client_swallows_failing_store_close() -> None:
+    """A failing store close is logged once with exception info and never escapes."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+
+    async def run() -> None:
+        client = MagicMock()
+        client.close = AsyncMock()
+        database = _FailingCloseStoreDatabase()
+        client.store = SimpleNamespace(database=database)
+        logger = MagicMock()
+
+        await close_matrix_client(client, logger)
+
+        assert database.close_calls == 1
+        logger.warning.assert_called_once()
+        call = logger.warning.call_args
+        assert call.args[0] == "Matrix crypto store close failed"
+        assert call.kwargs["exc_info"]
+
+    asyncio.run(run())
+
+
+def test_close_matrix_client_provider_error_survives_failing_store_close() -> None:
+    """The provider close's original exception propagates when the store close fails."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+
+    async def run() -> None:
+        client = MagicMock()
+
+        async def failing_provider_close() -> None:
+            raise OSError("provider close failed")
+
+        client.close = failing_provider_close
+        database = _FailingCloseStoreDatabase()
+        client.store = SimpleNamespace(database=database)
+        logger = MagicMock()
+
+        with pytest.raises(OSError, match="provider close failed"):
+            await close_matrix_client(client, logger)
+
+        assert database.close_calls == 1
+        logger.warning.assert_called_once()
+
+    asyncio.run(run())
+
+
+def test_close_matrix_client_cancellation_survives_failing_store_close() -> None:
+    """Cancellation during the provider close is not displaced by a failing store close."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+
+    async def run() -> None:
+        client = MagicMock()
+
+        async def cancelling_provider_close() -> None:
+            raise asyncio.CancelledError
+
+        client.close = cancelling_provider_close
+        database = _FailingCloseStoreDatabase()
+        client.store = SimpleNamespace(database=database)
+        logger = MagicMock()
+
+        with pytest.raises(asyncio.CancelledError):
+            await close_matrix_client(client, logger)
+
+        assert database.close_calls == 1
+
+    asyncio.run(run())

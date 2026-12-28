@@ -12,6 +12,7 @@ Covers:
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -782,6 +783,71 @@ def test_main_shutdown_success_logs_close_complete(
     mock_run_blocking_with_timeout.assert_called_once()
     mock_log_ble_shutdown_state.assert_called_once_with(context="shutdown")
     mock_meshtastic_logger.info.assert_any_call("Meshtastic client closed successfully")
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@patch("mmrelay.main.initialize_database")
+@patch("mmrelay.main.load_plugins")
+@patch("mmrelay.main.start_message_queue")
+@patch("mmrelay.main.connect_meshtastic")
+@patch("mmrelay.main.connect_matrix")
+@patch("mmrelay.main.join_matrix_room")
+@patch("mmrelay.main.get_message_queue")
+@patch("mmrelay.main.shutdown_plugins")
+@patch("mmrelay.main.stop_message_queue")
+def test_main_shutdown_releases_matrix_crypto_store(
+    _mock_stop_queue,
+    _mock_shutdown_plugins,
+    mock_get_queue,
+    mock_join_room,
+    mock_connect_matrix,
+    mock_connect_meshtastic,
+    _mock_start_queue,
+    _mock_load_plugins,
+    _mock_init_db,
+    mock_config,
+):
+    """Shutdown closes the Matrix client's crypto store database, not just HTTP."""
+
+    mock_connect_meshtastic.return_value = MagicMock()
+    mock_matrix_client = MagicMock()
+    mock_matrix_client.close = AsyncMock()
+    database = _FakeStoreDatabase()
+    mock_matrix_client.store = SimpleNamespace(database=database)
+    mock_connect_matrix.side_effect = _make_async_return(mock_matrix_client)
+    mock_join_room.side_effect = _async_noop
+
+    with (
+        patch("mmrelay.main.asyncio.Event", return_value=_ImmediateEvent()),
+        patch(
+            "mmrelay.main.asyncio.get_running_loop",
+            side_effect=make_patched_get_running_loop(),
+        ),
+        patch("mmrelay.main.asyncio.to_thread", side_effect=inline_to_thread),
+        patch("mmrelay.main.meshtastic_utils.check_connection", new=_async_noop),
+    ):
+        mock_queue = MagicMock()
+        mock_queue.ensure_processor_started = MagicMock()
+        mock_get_queue.return_value = mock_queue
+        try:
+            asyncio.run(main(mock_config))
+        finally:
+            _reset_all_mmrelay_globals()
+
+    mock_matrix_client.close.assert_awaited_once()
+    assert database.closed
 
 
 # =============================================================================

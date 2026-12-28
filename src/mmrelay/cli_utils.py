@@ -139,6 +139,7 @@ from mmrelay.constants.network import (
     HTTP_STATUS_UNAUTHORIZED,
 )
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.client_lifecycle import close_matrix_client
 from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 
 logger: logging.Logger | None = None
@@ -731,7 +732,7 @@ async def _logout_matrix_bot(
         finally:
             if temp_client is not None:
                 try:
-                    await temp_client.close()
+                    await close_matrix_client(temp_client, _get_logger())
                 except Exception:
                     # Ignore close failures but keep a trace for diagnostics.
                     _get_logger().debug(
@@ -818,7 +819,7 @@ async def _logout_matrix_bot(
             finally:
                 if temp_client is not None:
                     try:
-                        await temp_client.close()
+                        await close_matrix_client(temp_client, _get_logger())
                     except (OSError, asyncio.TimeoutError):
                         # Avoid masking the original error; log for diagnostics only.
                         _get_logger().debug(
@@ -889,7 +890,7 @@ async def _logout_matrix_bot(
         finally:
             if main_client is not None:
                 try:
-                    await main_client.close()
+                    await close_matrix_client(main_client, _get_logger())
                 except (OSError, asyncio.TimeoutError):
                     _get_logger().debug(
                         "Ignoring error while closing main Matrix client",

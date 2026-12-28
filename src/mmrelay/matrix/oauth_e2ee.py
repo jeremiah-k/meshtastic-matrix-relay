@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar, cast
 from urllib.parse import urlsplit, urlunsplit
 
+from mmrelay.matrix.client_lifecycle import close_matrix_client
 from mmrelay.matrix.oauth import (
     OAuthError,
     OAuthSession,
@@ -198,4 +199,8 @@ async def self_sign_device(
             oauth_authenticated=True,
         )
     finally:
-        await finish_task(asyncio.create_task(client.close()))
+        # Draining through the helper releases the crypto store inside the
+        # drained task, so a cancelled caller still leaves the store closed.
+        await finish_task(
+            asyncio.create_task(close_matrix_client(client, facade.logger))
+        )
