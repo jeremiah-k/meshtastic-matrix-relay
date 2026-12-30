@@ -385,7 +385,9 @@ def _waits_between_error_and_next_poll(timeline: list[tuple[str, Any]]) -> list[
     return waits
 
 
-def test_returned_sync_error_surfaces_to_supervisor_without_tight_poll() -> None:
+def test_returned_sync_error_surfaces_to_supervisor_without_tight_poll(
+    reset_meshtastic_globals,
+) -> None:
     """A returned SyncError waits out one supervisor cooldown, not a tight re-poll."""
     result = _run_scenario(
         poll_outcomes={1: "error", 2: "success"},
@@ -430,7 +432,9 @@ def test_returned_sync_error_surfaces_to_supervisor_without_tight_poll() -> None
         assert _BODY_TEXT not in message
 
 
-def test_sync_error_retry_after_is_not_shortened_by_30s_cap() -> None:
+def test_sync_error_retry_after_is_not_shortened_by_30s_cap(
+    reset_meshtastic_globals,
+) -> None:
     """A longer valid 429 retry delay is honored, not capped or shortened."""
     result = _run_scenario(
         poll_outcomes={1: "error", 2: "success"},
@@ -465,7 +469,9 @@ def test_sync_error_retry_after_is_not_shortened_by_30s_cap() -> None:
     assert "retrying in 45.0 seconds" in sanitized[0]
 
 
-def test_shutdown_during_cooldown_stops_without_restart() -> None:
+def test_shutdown_during_cooldown_stops_without_restart(
+    reset_meshtastic_globals,
+) -> None:
     """Shutdown requested mid-cooldown interrupts the wait and stops the loop."""
     result = _run_scenario(
         poll_outcomes={1: "error"},
@@ -491,8 +497,8 @@ def test_shutdown_during_cooldown_stops_without_restart() -> None:
     assert len(sanitized) == 1
 
 
-def test_server_error_with_forbidden_errcode_keeps_polling_without_credential_removal() -> (
-    None
+def test_server_error_with_forbidden_errcode_keeps_polling_without_credential_removal(
+    reset_meshtastic_globals,
 ):
     """A 503 carrying M_FORBIDDEN is a server error and keeps the session."""
     result = _run_scenario(
@@ -516,7 +522,9 @@ def test_server_error_with_forbidden_errcode_keeps_polling_without_credential_re
     assert _waits_between_error_and_next_poll(result["timeline"]) == [5.0]
 
 
-def test_unknown_token_poll_error_keeps_bounded_cadence_and_credentials() -> None:
+def test_unknown_token_poll_error_keeps_bounded_cadence_and_credentials(
+    reset_meshtastic_globals,
+) -> None:
     """A 401 carrying M_UNKNOWN_TOKEN retries on the bounded cadence with the session intact."""
     result = _run_scenario(
         poll_outcomes={1: "error", 2: "success"},
@@ -540,7 +548,9 @@ def test_unknown_token_poll_error_keeps_bounded_cadence_and_credentials() -> Non
     result["mock_client"].logout.assert_not_called()
 
 
-def test_response_callback_registered_once_across_loop_restarts() -> None:
+def test_response_callback_registered_once_across_loop_restarts(
+    reset_meshtastic_globals,
+) -> None:
     """Restarting the supervision loop never accumulates response callbacks."""
     result = _run_scenario(
         poll_outcomes={1: "error", 2: "success", 3: "error", 4: "success"},
@@ -564,7 +574,9 @@ def test_response_callback_registered_once_across_loop_restarts() -> None:
     assert len(sanitized) == 2
 
 
-def test_sync_poll_failure_handled_once_without_fallthrough() -> None:
+def test_sync_poll_failure_handled_once_without_fallthrough(
+    reset_meshtastic_globals,
+) -> None:
     """Each SyncPollFailed is handled once, with no generic-branch fallthrough."""
     result = _run_scenario(
         poll_outcomes={1: "error", 2: "success", 3: "error", 4: "success"},
@@ -663,7 +675,9 @@ def test_cooldown_seconds_never_goes_below_floor_or_caps_valid_delays() -> None:
     assert cooldown_seconds(huge_seconds) == huge_seconds
 
 
-def test_beyond_float_retry_after_keeps_floor_cadence_without_escaping() -> None:
+def test_beyond_float_retry_after_keeps_floor_cadence_without_escaping(
+    reset_meshtastic_globals,
+) -> None:
     """A retry_after_ms integer too large for a float is dropped, not fatal.
 
     The SDK's error schema types retry_after_ms as an unbounded integer, so a
@@ -756,6 +770,7 @@ async def test_startup_drain_wait_ignores_only_transient_sync_poll_failure(
 
 def test_transient_sync_poll_failure_does_not_withhold_ready_marker(
     tmp_path: Path,
+    reset_meshtastic_globals,
 ) -> None:
     """Transient poll failures publish and keep readiness across cooldowns."""
     drain_event = threading.Event()
@@ -793,7 +808,10 @@ def test_transient_sync_poll_failure_does_not_withhold_ready_marker(
     assert not ready_path.exists()
 
 
-def test_returned_sync_error_during_ready_write_keeps_marker(tmp_path: Path) -> None:
+def test_returned_sync_error_during_ready_write_keeps_marker(
+    tmp_path: Path,
+    reset_meshtastic_globals,
+) -> None:
     """A transient failure during ready-file creation must not remove the marker."""
     drain_event = threading.Event()
     drain_event.set()
@@ -834,6 +852,7 @@ def test_returned_sync_error_during_ready_write_keeps_marker(tmp_path: Path) -> 
 
 def test_huge_representable_retry_after_is_honored_and_shutdown_interrupts(
     tmp_path: Path,
+    reset_meshtastic_globals,
 ) -> None:
     """A huge representable delay uses a real timer and shutdown still cancels it."""
     drain_event = threading.Event()

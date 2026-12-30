@@ -5,6 +5,7 @@ and startup robustness during Matrix connection establishment.
 """
 
 import asyncio
+import contextlib
 import sys
 import types
 from types import SimpleNamespace
@@ -339,6 +340,33 @@ async def test_connect_matrix_sync_validation_error_retries_with_invite_safe_fil
     assert "mmrelay_first_sync_filter" in mock_client.__dict__
 
 
+@contextlib.contextmanager
+def _restore_connect_globals():
+    """Restore every matrix_utils/config global a successful connect replaces.
+
+    connect_matrix(config) rewrites config, matrix_rooms, bot_user_id,
+    matrix_homeserver, matrix_access_token and config_module.relay_config in
+    addition to matrix_client; clearing matrix_client alone leaves those
+    values visible to later tests.
+    """
+    names = (
+        "config",
+        "matrix_client",
+        "matrix_rooms",
+        "bot_user_id",
+        "matrix_homeserver",
+        "matrix_access_token",
+    )
+    saved = {name: getattr(matrix_utils_module, name, None) for name in names}
+    saved_relay_config = getattr(config_module, "relay_config", None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(matrix_utils_module, name, value)
+        config_module.relay_config = saved_relay_config
+
+
 @pytest.mark.asyncio
 async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypatch):
     """Both invite-safe retries keep full room state and never clear a saved sync token.
@@ -419,6 +447,7 @@ async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypa
         return mock_client, sync_calls, descriptor_snapshots
 
     with (
+        _restore_connect_globals(),
         patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
         patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
         patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),

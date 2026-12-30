@@ -1091,12 +1091,15 @@ async def test_drain_bounds_wait_for_shielded_rotation(monkeypatch):
     monkeypatch.setattr(key_recovery, "_DRAIN_WAIT_TIMEOUT", 0.05)
     rotation_done = asyncio.Event()
     entered_rotation = asyncio.Event()
+    release_rotation = asyncio.Event()
 
     async def request_with_rotation(event, tx_id=None):
         entered_rotation.set()
 
         async def rotation() -> None:
-            await _real_sleep(0.5)
+            # Held open by an event, not a timer: the drain-bound assertion
+            # must observe a pending rotation regardless of loop scheduling.
+            await release_rotation.wait()
             rotation_done.set()
 
         await finish_task(asyncio.create_task(rotation()))
@@ -1117,7 +1120,9 @@ async def test_drain_bounds_wait_for_shielded_rotation(monkeypatch):
     await asyncio.wait_for(recovery.drain(), timeout=2.0)
     assert not rotation_done.is_set()  # the rotation was still in flight
 
-    # The cancelled task finishes its shielded rotation afterwards, then exits.
+    # Release the shielded rotation only after the drain returned, then let
+    # the cancelled task finish and exit.
+    release_rotation.set()
     await _await_condition(lambda: rotation_done.is_set(), timeout=2.0)
     await _pump_loops()
     assert not _other_tasks()
@@ -1132,12 +1137,15 @@ async def test_drain_cancellation_is_not_hostage_to_shielded_rotation(monkeypatc
     monkeypatch.setattr(key_recovery, "_DRAIN_WAIT_TIMEOUT", 30.0)
     rotation_done = asyncio.Event()
     entered_rotation = asyncio.Event()
+    release_rotation = asyncio.Event()
 
     async def request_with_rotation(event, tx_id=None):
         entered_rotation.set()
 
         async def rotation() -> None:
-            await _real_sleep(1.0)
+            # Held open by an event, not a timer: the cancellation assertion
+            # must observe a pending rotation regardless of loop scheduling.
+            await release_rotation.wait()
             rotation_done.set()
 
         await finish_task(asyncio.create_task(rotation()))
@@ -1162,7 +1170,8 @@ async def test_drain_cancellation_is_not_hostage_to_shielded_rotation(monkeypatc
     assert isinstance(results[0], asyncio.CancelledError)
     assert not rotation_done.is_set()
 
-    # Let the still-running shielded rotation finish and the task exit.
+    # Release the still-running shielded rotation, then let the task exit.
+    release_rotation.set()
     await _await_condition(lambda: rotation_done.is_set(), timeout=3.0)
     await _pump_loops()
     assert not _other_tasks()

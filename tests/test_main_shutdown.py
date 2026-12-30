@@ -913,6 +913,7 @@ def test_client_close_releases_store_before_shielded_rotation_finishes():
     real_wait_for = asyncio.wait_for
     rotation_done = []
     transmissions = []
+    release_rotation = asyncio.Event()
 
     async def _await_condition(condition, timeout: float = 2.0) -> None:
         async def poll() -> None:
@@ -934,7 +935,10 @@ def test_client_close_releases_store_before_shielded_rotation_finishes():
         transmissions.append(event.session_id)
 
         async def rotation() -> None:
-            await real_sleep(1.0)
+            # Held open by an event, not a timer: the store-release
+            # assertions below must observe a pending rotation regardless of
+            # event-loop scheduling delays.
+            await release_rotation.wait()
             rotation_done.append(True)
 
         # The OAuth transport finishes the rotation through cancellation.
@@ -965,7 +969,9 @@ def test_client_close_releases_store_before_shielded_rotation_finishes():
         assert database.closed
         assert not rotation_done  # the rotation was still in flight
 
-        # The cancelled task finishes its shielded rotation and exits.
+        # Release the shielded rotation only after the store-release
+        # assertions, then let the cancelled task finish and exit.
+        release_rotation.set()
         await _await_condition(lambda: bool(rotation_done), timeout=3.0)
         await _pump()
         assert (
