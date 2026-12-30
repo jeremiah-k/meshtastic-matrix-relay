@@ -15,11 +15,20 @@ deduplicated no-op: there is no wait, no manual resend, no expiry, and no
 mutation of SDK queues. A session id inside an undecryptable event is not
 authenticated until the event decrypts, so dedup and suppression state is
 keyed by room and session together and never persists beyond this
-scheduler and the SDK's own registry: a same-id entry from a different
-room never suppresses this room's recovery. A pending condition that
-persists is reported through a rate-limited sanitized diagnostic for
-operator investigation instead of an automatic replay. Logs carry event
-and room identifiers only — never session ids, keys, or message content.
+scheduler and the SDK's own registry: a same-id entry recorded for a
+different room never suppresses this room's recovery inside the scheduler.
+The SDK's own registry is keyed by session id alone, so its duplicate guard
+still refuses ``request_room_key`` while another room's genuine pending
+request holds that session id; that collision is logged as an SDK refusal,
+never as a benign duplicate, and the genuine entry is not mutated. The one
+regression this guard can produce — a non-2xx reply that the SDK parses as
+a success-typed response and records as pending — is undone here: the false
+entry this scheduler's own failed attempt created for this room is
+discarded, in memory and in the store, before the bounded retry continues.
+A pending condition that persists is reported through a rate-limited
+sanitized diagnostic for operator investigation instead of an automatic
+replay. Logs carry event and room identifiers only — never session ids,
+keys, or message content.
 """
 
 from __future__ import annotations
@@ -119,6 +128,11 @@ RECOVERY_TRANSIENT_EXCEPTIONS: tuple[type[BaseException], ...] = (
 _TRANSIENT_REQUEST_ERROR_STATUSES = frozenset({"M_LIMIT_EXCEEDED", "M_UNAVAILABLE"})
 
 
+def _event_id(event: Any) -> Any:
+    """Return the event id for diagnostics without assuming the attribute exists."""
+    return getattr(event, "event_id", None)
+
+
 def _transient_http_failure(response: object) -> bool:
     """Return whether hard HTTP 429/5xx evidence marks this response as failed.
 
@@ -153,6 +167,40 @@ def _request_error_is_transient(response: object) -> bool:
     if http_status_conflict(response):
         return False
     return matrix_errcode(response) in _TRANSIENT_REQUEST_ERROR_STATUSES
+
+
+def _discard_failed_pending_request(
+    client: Any, session_id: str, room_id: str
+) -> bool:
+    """Remove the pending key-request entry a failed HTTP response left behind.
+
+    The SDK parses a non-2xx reply whose body does not validate as a Matrix
+    error (an empty body, or a proxy's HTML page) as a success-typed
+    ``RoomKeyRequestResponse``, records it in ``outgoing_key_requests`` and
+    persists it in the crypto store before returning. Left in place, that
+    entry suppresses every later key request for the session through the
+    SDK's duplicate guard, including after a restart, even though no key
+    request was sent. Only an entry naming this room is discarded; a genuine
+    request recorded for another room is never mutated.
+    """
+    registry = getattr(client, "outgoing_key_requests", None)
+    if not isinstance(registry, dict):
+        return False
+    entry = registry.get(session_id)
+    if entry is None or getattr(entry, "room_id", None) != room_id:
+        return False
+    registry.pop(session_id, None)
+    store = getattr(getattr(client, "olm", None), "store", None)
+    remove = getattr(store, "remove_outgoing_key_request", None)
+    if callable(remove):
+        try:
+            remove(entry)
+        except Exception as exc:  # noqa: BLE001 - store cleanup is best effort
+            logging.getLogger(__name__).debug(
+                "Could not remove failed key-request persistence (%s)",
+                type(exc).__name__,
+            )
+    return True
 
 
 # The SDK raises this exact message when a session already has an outstanding
@@ -273,7 +321,7 @@ class MissingSessionRecovery:
         key = (room_id, session_id)
         if key in self._active or key in self._waiting:
             self._logger.debug(
-                "Key recovery already scheduled for event %s", event.event_id
+                "Key recovery already scheduled for event %s", _event_id(event)
             )
             return
         if self._is_sdk_pending(session_id, room_id):
@@ -285,14 +333,14 @@ class MissingSessionRecovery:
             # work dies with it, quietly.
             self._logger.debug(
                 "Dropping key recovery for event %s: the client is gone",
-                event.event_id,
+                _event_id(event),
             )
             return
         if not self._recovery_ready(client):
             self._logger.error(
                 "Cannot request keys for event %s: "
                 "client has no usable logged-in E2EE identity",
-                event.event_id,
+                _event_id(event),
             )
             return
         if len(self._active) >= self._max_active:
@@ -303,13 +351,13 @@ class MissingSessionRecovery:
                         "dropping new decryption failures instead of "
                         "queueing unbounded work",
                         room_id,
-                        event.event_id,
+                        _event_id(event),
                     )
                 else:
                     self._logger.debug(
                         "Key recovery backlog full; dropped key recovery for "
                         "event %s",
-                        event.event_id,
+                        _event_id(event),
                     )
                 return
             self._waiting[key] = (event, room_id)
@@ -391,7 +439,7 @@ class MissingSessionRecovery:
         self._prune_pending_observations(key)
         self._logger.debug(
             "Key request for event %s is already pending in the SDK; not resending",
-            event.event_id,
+            _event_id(event),
         )
         if count >= _PENDING_DIAGNOSTIC_THRESHOLD and self._pending_limiter.allow():
             self._logger.warning(
@@ -400,7 +448,7 @@ class MissingSessionRecovery:
                 "attempted; investigate the client's key-sharing state",
                 room_id,
                 count,
-                event.event_id,
+                _event_id(event),
             )
 
     def _prune_pending_observations(self, current_key: tuple[str, str]) -> None:
@@ -441,9 +489,24 @@ class MissingSessionRecovery:
             next_key, (next_event, next_room) = self._waiting.popitem(last=False)
             self._start(next_key, next_event, next_room)
 
-    def _is_benign_duplicate(self, session_id: str, exc: BaseException) -> bool:
-        """Treat the SDK's duplicate raise as benign only when corroborated."""
-        return str(exc) == _DEDUP_MESSAGE and session_id in self._sdk_pending_requests()
+    def _is_benign_duplicate(
+        self, session_id: str, room_id: str, exc: BaseException
+    ) -> bool:
+        """Treat the SDK's duplicate raise as benign only when corroborated.
+
+        Corroboration is the SDK registry entry for this session, and it must
+        name this room (or carry no room evidence): the SDK registry is keyed
+        by session id alone, so an entry recorded for another room blocks this
+        room's ``request_room_key`` too. That collision is not a duplicate of
+        this room's request and must not be reported as one.
+        """
+        if str(exc) != _DEDUP_MESSAGE:
+            return False
+        entry = self._sdk_pending_requests().get(session_id)
+        if entry is None:
+            return False
+        entry_room = getattr(entry, "room_id", None)
+        return entry_room is None or entry_room == room_id
 
     async def _recover(self, key: tuple[str, str], event: Any, room_id: str) -> None:
         """Run the bounded attempt loop for one room-session pair with one transaction id."""
@@ -453,7 +516,7 @@ class MissingSessionRecovery:
             # The client was collected mid-flight; drop the work quietly.
             self._logger.debug(
                 "Dropping key recovery for event %s: the client is gone",
-                event.event_id,
+                _event_id(event),
             )
             return
         tx_id = str(uuid.uuid4())
@@ -468,16 +531,22 @@ class MissingSessionRecovery:
                 except asyncio.CancelledError:
                     raise
                 except LocalProtocolError as exc:
-                    if self._is_benign_duplicate(session_id, exc):
+                    if self._is_benign_duplicate(session_id, room_id, exc):
                         self._logger.info(
                             "Key request for event %s is already pending in the "
                             "SDK; no duplicate sent",
-                            event.event_id,
+                            _event_id(event),
+                        )
+                    elif str(exc) == _DEDUP_MESSAGE:
+                        self._logger.error(
+                            "Key request for event %s was refused by the SDK: "
+                            "another room's pending request holds this session id",
+                            _event_id(event),
                         )
                     else:
                         self._logger.error(
                             "Key request for event %s stopped: %s",
-                            event.event_id,
+                            _event_id(event),
                             type(exc).__name__,
                         )
                     return
@@ -488,7 +557,7 @@ class MissingSessionRecovery:
                         # traceback would put it in the log.
                         self._logger.error(
                             "Key request for event %s failed after %d attempts (%s)",
-                            event.event_id,
+                            _event_id(event),
                             self._max_attempts,
                             type(exc).__name__,
                         )
@@ -497,7 +566,7 @@ class MissingSessionRecovery:
                         "Key request attempt %d for event %s failed transiently "
                         "(%s); retrying",
                         attempt + 1,
-                        event.event_id,
+                        _event_id(event),
                         type(exc).__name__,
                     )
                 except Exception as exc:
@@ -506,37 +575,54 @@ class MissingSessionRecovery:
                     # type name only — never the exception text or a traceback.
                     self._logger.error(
                         "Key request for event %s failed unexpectedly (%s)",
-                        event.event_id,
+                        _event_id(event),
                         type(exc).__name__,
                     )
                     return
                 else:
-                    if isinstance(
-                        response, RoomKeyRequestResponse
-                    ) and not _transient_http_failure(response):
+                    status = http_status(response)
+                    conflict = http_status_conflict(response)
+                    success_typed = isinstance(response, RoomKeyRequestResponse)
+                    if (
+                        success_typed
+                        and not conflict
+                        and (status is None or 200 <= status < 300)
+                    ):
                         self._logger.info(
                             "Requested keys for failed decryption of event %s "
                             "(attempt %d/%d)",
-                            event.event_id,
+                            _event_id(event),
                             attempt + 1,
                             self._max_attempts,
                         )
                         return
+                    if success_typed:
+                        # A non-2xx reply whose body does not parse as a Matrix
+                        # error arrives success-typed: the SDK recorded and
+                        # persisted the session as pending before returning,
+                        # although no key request was sent. Discard that false
+                        # entry so the retry and later events are not
+                        # suppressed by it.
+                        if _discard_failed_pending_request(client, session_id, room_id):
+                            self._logger.debug(
+                                "Discarded SDK pending key request for event %s "
+                                "left by a failed HTTP response (http %s)",
+                                _event_id(event),
+                                status,
+                            )
                     # An error response, or a success-typed response whose
                     # hard HTTP status says the server actually failed (a
                     # 503 with an unparseable body arrives success-typed and
                     # the SDK records the session as pending): classify from
                     # the evidence, retry transient failures, and stop on
                     # terminal ones.
-                    if isinstance(
-                        response, RoomKeyRequestError
-                    ) or _transient_http_failure(response):
+                    if isinstance(response, RoomKeyRequestError) or success_typed:
                         if _request_error_is_transient(response):
                             if is_last_attempt:
                                 self._logger.error(
                                     "Key request for event %s failed after %d "
                                     "attempts (last errcode %s, http %s)",
-                                    event.event_id,
+                                    _event_id(event),
                                     self._max_attempts,
                                     matrix_errcode(response),
                                     http_status(response),
@@ -547,7 +633,7 @@ class MissingSessionRecovery:
                                 "limited or deferred (errcode %s, http %s); "
                                 "retrying",
                                 attempt + 1,
-                                event.event_id,
+                                _event_id(event),
                                 matrix_errcode(response),
                                 http_status(response),
                             )
@@ -555,7 +641,7 @@ class MissingSessionRecovery:
                             self._logger.error(
                                 "Key request for event %s stopped with terminal "
                                 "errcode %s (http %s)",
-                                event.event_id,
+                                _event_id(event),
                                 matrix_errcode(response),
                                 http_status(response),
                             )
@@ -566,7 +652,7 @@ class MissingSessionRecovery:
                             self._logger.error(
                                 "Key request for event %s returned unexpected "
                                 "response type %s after %d attempts",
-                                event.event_id,
+                                _event_id(event),
                                 response_type,
                                 self._max_attempts,
                             )
@@ -575,7 +661,7 @@ class MissingSessionRecovery:
                             "Unexpected key request response type %s for event "
                             "%s (attempt %d/%d)",
                             response_type,
-                            event.event_id,
+                            _event_id(event),
                             attempt + 1,
                             self._max_attempts,
                         )

@@ -593,7 +593,13 @@ async def test_missing_session_recovery_uses_http_evidence_for_request_errors():
 
 
 async def test_terminal_key_request_error_logs_validated_errcode(caplog):
-    """A hostile errcode cannot forge log lines in either request-error branch."""
+    """A hostile errcode cannot forge log lines in either request-error branch.
+
+    The hostile value rides in the SDK's ``status_code`` field (the errcode
+    slot) so both logging paths — the transient 503 retry warning and the
+    terminal error — must read it through the validated accessor and log
+    nothing from it.
+    """
     import logging
 
     from mmrelay.matrix.key_recovery import (
@@ -601,6 +607,8 @@ async def test_terminal_key_request_error_logs_validated_errcode(caplog):
         RoomKeyRequestError,
         RoomKeyRequestResponse,
     )
+
+    hostile_errcode = "M_FORBIDDEN\nforged log line"
 
     client = MagicMock()
     client.user_id = "@bot:matrix.org"
@@ -611,12 +619,16 @@ async def test_terminal_key_request_error_logs_validated_errcode(caplog):
     async def hostile_then_success(event, tx_id=None):
         attempts.append(tx_id)
         if len(attempts) == 1:
-            # A malformed errcode rides in with the first response; the
-            # second response carries clean HTTP 5xx evidence so the
-            # transient branch's log values are exercised too.
-            error = RoomKeyRequestError("M_FORBIDDEN\nforged log line", None)
+            # Transient branch: HTTP 5xx plus the hostile errcode.
+            error = RoomKeyRequestError("server said no", hostile_errcode)
             error.http_status = 503
             error.transport_response = SimpleNamespace(status=503)
+            return error
+        if len(attempts) == 2:
+            # Terminal branch: HTTP 403 plus the same hostile errcode.
+            error = RoomKeyRequestError("server said no", hostile_errcode)
+            error.http_status = 403
+            error.transport_response = SimpleNamespace(status=403)
             return error
         return RoomKeyRequestResponse(
             tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
@@ -638,12 +650,19 @@ async def test_terminal_key_request_error_logs_validated_errcode(caplog):
         await _pump_loops()
     await recovery.drain()
 
+    assert len(attempts) == 2
     assert "forged log line" not in caplog.text
     assert not any("M_FORBIDDEN\n" in record.message for record in caplog.records)
-    # The first attempt logged the malformed errcode as absent (None) and
-    # still classified the response from its HTTP 5xx evidence.
-    assert any("errcode None" in record.message for record in caplog.records)
-    assert any("retrying" in record.message for record in caplog.records)
+    # Both branches ran: the 5xx attempt warned and retried, the 403 attempt
+    # stopped terminally; each logged the malformed errcode as absent.
+    assert any(
+        "errcode None" in record.message and "retrying" in record.message
+        for record in caplog.records
+    )
+    assert any(
+        "stopped with terminal" in record.message and "errcode None" in record.message
+        for record in caplog.records
+    )
 
 
 async def test_missing_session_recovery_backoff_caps_at_max_delay(
@@ -1296,4 +1315,109 @@ async def test_missing_session_recovery_unexpected_response_type_exhaustion():
         assert logger.exception.call_count == 0  # type name only, no exc_info
         assert [call.args[0] for call in mock_sleep.await_args_list] == [2.0, 4.0]
     await recovery.drain()
+    assert not _other_tasks()
+
+
+async def test_success_typed_5xx_discards_false_sdk_pending_entry_before_retry():
+    """A 503 parsed as success must not leave a pending entry blocking the retry.
+
+    The pinned SDK records a success-typed response as a pending key request
+    and persists it, so its own duplicate guard refuses every later call for
+    the session. The scheduler discards that false entry (memory and store)
+    for its own room and then retries with the same transaction id.
+    """
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    dedup_message = "A key sharing request is already sent out for this session id."
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    registry: dict[str, Any] = {}
+    client.outgoing_key_requests = registry
+    removed: list[Any] = []
+    client.olm = SimpleNamespace(
+        store=SimpleNamespace(remove_outgoing_key_request=removed.append)
+    )
+    attempts: list[str] = []
+
+    def pending_entry(session_id: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            request_id=session_id,
+            session_id=session_id,
+            room_id="!room:example.org",
+            algorithm="m.megolm.v1.aes-sha2",
+        )
+
+    async def sdk_like_request(event, tx_id=None):
+        attempts.append(tx_id)
+        if event.session_id in registry:
+            raise LocalProtocolError(dedup_message)
+        entry = pending_entry(event.session_id)
+        registry[event.session_id] = entry
+        response = RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+        if len(attempts) == 1:
+            response.transport_response = SimpleNamespace(status=503)
+        else:
+            response.transport_response = SimpleNamespace(status=200)
+        return response
+
+    client.request_room_key = sdk_like_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    with patch("asyncio.sleep", new_callable=AsyncMock):
+        recovery.request(_make_session_event("session-503"), "!room:example.org")
+        await _await_condition(lambda: len(attempts) == 2)
+        await _pump_loops()
+        await recovery.drain()
+
+    assert len(attempts) == 2
+    assert len(set(attempts)) == 1  # one transaction id across both attempts
+    assert removed and removed[0].room_id == "!room:example.org"
+    assert registry["session-503"].room_id == "!room:example.org"  # the real success
+    assert logger.error.call_count == 0
+    assert logger.info.call_count == 1
+    assert not _other_tasks()
+
+
+async def test_cross_room_duplicate_is_logged_as_sdk_refusal_not_benign():
+    """A duplicate raise corroborated only by another room's entry is not benign.
+
+    The SDK registry is keyed by session id alone, so a genuine pending
+    request recorded for another room still blocks request_room_key here.
+    That collision is logged as an SDK refusal, and the other room's entry is
+    never mutated.
+    """
+    from mmrelay.matrix.key_recovery import LocalProtocolError, MissingSessionRecovery
+
+    dedup_message = "A key sharing request is already sent out for this session id."
+    other_room_entry = SimpleNamespace(room_id="!room-a")
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {"session-shared": other_room_entry}
+    attempts: list[str] = []
+
+    async def raising_request(event, tx_id=None):
+        attempts.append(event.session_id)
+        raise LocalProtocolError(dedup_message)
+
+    client.request_room_key = raising_request
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger)
+
+    recovery.request(_make_session_event("session-shared"), "!room-b")
+    await _await_condition(lambda: logger.error.call_count == 1)
+    await _pump_loops()
+    await recovery.drain()
+
+    assert attempts == ["session-shared"]
+    assert logger.info.call_count == 0
+    assert "another room" in logger.error.call_args.args[0]
+    assert client.outgoing_key_requests["session-shared"] is other_room_entry
     assert not _other_tasks()

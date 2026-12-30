@@ -1547,3 +1547,131 @@ def test_close_matrix_client_cancellation_survives_failing_store_close() -> None
         assert database.close_calls == 1
 
     asyncio.run(run())
+
+
+_REQUEST_ROOM_KEY_HTML_503_RETRY = """
+    import asyncio
+    import json
+    import logging
+    import sys
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    import aiohttp
+    from nio import AsyncClient, MegolmEvent
+
+    import mmrelay.matrix_utils  # facade must load before matrix submodules
+    from mmrelay.matrix.client_config import build_matrix_client_config
+    import mmrelay.matrix.key_recovery as key_recovery
+
+    ROOM_ID = "!sdk:example.com"
+
+    def megolm_event(session_id, event_id):
+        event = MegolmEvent(
+            {
+                "type": "m.room.encrypted",
+                "sender": "@peer:example.com",
+                "origin_server_ts": 1,
+                "event_id": event_id,
+                "room_id": ROOM_ID,
+            },
+            device_id="SDK-PEER",
+            ciphertext="cHJvb2Y=",
+            algorithm="m.megolm.v1.aes-sha2",
+            room_id=ROOM_ID,
+        )
+        event.sender_key = "proof-sender-key"
+        event.session_id = session_id
+        return event
+
+    async def main():
+        # Retry backoff must not sleep real seconds in a contract probe.
+        key_recovery.E2EE_KEY_REQUEST_BASE_DELAY = 0.01
+        key_recovery.E2EE_KEY_REQUEST_MAX_DELAY = 0.02
+        client = AsyncClient(
+            "https://matrix.example.com",
+            store_path=sys.argv[1],
+            config=build_matrix_client_config(
+                e2ee_enabled=True, max_limit_exceeded=0, max_timeouts=0
+            ),
+        )
+        client.restore_login("@relay:example.com", "SDK-DEVICE", "test-sdk-access")
+
+        def html_transport(status):
+            return SimpleNamespace(
+                status=status,
+                content_type="text/html",
+                content_disposition=None,
+                json=AsyncMock(side_effect=aiohttp.ContentTypeError(None, None)),
+                text=AsyncMock(
+                    return_value="<html><body>503 Service Unavailable</body></html>"
+                ),
+            )
+
+        def json_transport(status, body):
+            return SimpleNamespace(
+                status=status,
+                content_type="application/json",
+                content_disposition=None,
+                json=AsyncMock(return_value=dict(body)),
+                text=AsyncMock(return_value=json.dumps(body)),
+            )
+
+        calls = []
+
+        async def request(*args, **kwargs):
+            calls.append(args[1])
+            if len(calls) == 1:
+                return html_transport(503)
+            return json_transport(200, {})
+
+        client.client_session = SimpleNamespace(
+            request=AsyncMock(side_effect=request), close=AsyncMock(), closed=False
+        )
+        try:
+            recovery = key_recovery.get_recovery(
+                client, logging.getLogger("mmrelay.matrix.key_recovery")
+            )
+            assert recovery is not None
+            recovery.request(megolm_event("session-html-503", "$html-503"), ROOM_ID)
+            for _ in range(20000):
+                if (
+                    len(calls) >= 2
+                    and "session-html-503" in client.outgoing_key_requests
+                ):
+                    break
+                await asyncio.sleep(0)
+            else:
+                raise AssertionError("recovery never settled")
+            evidence = {
+                "http_calls": len(calls),
+                "same_transaction_path": len(calls) == 2 and calls[0] == calls[1],
+                "recorded_room": getattr(
+                    client.outgoing_key_requests.get("session-html-503"),
+                    "room_id",
+                    None,
+                ),
+                "persisted": sorted(client.store.load_outgoing_key_requests()),
+            }
+        finally:
+            await key_recovery.drain_missing_session_recovery(client)
+            await client.close()
+            client.store.database.close()
+        print(json.dumps(evidence))
+    asyncio.run(main())
+"""
+
+
+def test_real_sdk_html_503_retries_with_same_transaction_id(tmp_path: Path) -> None:
+    """A 5xx HTML page does not poison the SDK registry against the retry.
+
+    The pinned SDK parses a 503 HTML reply as a success-typed
+    RoomKeyRequestResponse and persists the session as pending. The scheduler
+    must discard that false entry so the retry reaches the server: two HTTP
+    requests under one transaction id, and only the real 200 is recorded.
+    """
+    evidence = json.loads(run_sdk(_REQUEST_ROOM_KEY_HTML_503_RETRY, tmp_path))
+    assert evidence["http_calls"] == 2
+    assert evidence["same_transaction_path"] is True
+    assert evidence["recorded_room"] == "!sdk:example.com"
+    assert evidence["persisted"] == ["session-html-503"]
