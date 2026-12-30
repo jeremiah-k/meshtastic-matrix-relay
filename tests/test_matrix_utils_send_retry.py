@@ -414,3 +414,66 @@ async def test_state_change_between_attempts_stops_before_next_send():
 
     assert result is None
     assert mock_client.room_send.await_count == 1
+
+
+async def test_transient_state_read_failure_retries_within_budget():
+    """A transient encryption-state read failure spends the retry budget.
+
+    For a plaintext room the state proof reads the server's encryption event
+    before any send. A timeout on that read is a transient proof failure, not
+    a policy refusal: nothing was sent, so the loop retries the proof and
+    then sends once it succeeds.
+    """
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        side_effect=[
+            asyncio.TimeoutError(),
+            _absent_encryption_event("!room:matrix.org"),
+        ]
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$sent"))
+
+    sleep_calls.clear()
+
+    async def _record(seconds: float = 0.0) -> None:
+        sleep_calls.append(seconds)
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is not None
+    assert mock_client.room_get_state_event.await_count == 2
+    assert mock_client.room_send.await_count == 1
+    assert len(sleep_calls) == 1
+
+
+async def test_policy_refusal_stops_without_retry_or_state_retry():
+    """A policy refusal (unknown cached state) never retries and never sends."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=None)}
+    mock_client.room_get_state_event = AsyncMock()
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$sent"))
+
+    sleep_calls.clear()
+
+    async def _record(seconds: float = 0.0) -> None:
+        sleep_calls.append(seconds)
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record):
+        result = await _send_matrix_message_with_retry(
+            mock_client,
+            "!room:matrix.org",
+            {"msgtype": "m.text", "body": "hi"},
+        )
+
+    assert result is None
+    assert mock_client.room_send.await_count == 0
+    assert mock_client.room_get_state_event.await_count == 0
+    assert sleep_calls == []

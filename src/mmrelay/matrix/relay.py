@@ -217,6 +217,22 @@ async def _send_matrix_message_with_retry(
                 timeout=facade.MATRIX_ROOM_SEND_TIMEOUT,
             )
         except OutboundPolicyError as exc:
+            if exc.reason == "unconfirmable_state" and attempt < max_retries:
+                # The encryption-state read itself failed transiently (a
+                # timeout or transport error): nothing was sent, so spend the
+                # existing retry budget proving the state again. Policy
+                # refusals (inactive client, unknown state, unproven
+                # plaintext, unavailable E2EE) stay terminal.
+                delay = _retry_backoff_delay(attempt, base_delay, max_delay)
+                jitter = rng.uniform(0, delay * 0.1)
+                total_delay = delay + jitter
+                facade.logger.warning(
+                    f"Cannot confirm encryption state for Matrix room {room_id} "
+                    f"(attempt {attempt + 1}/{max_retries + 1}): {exc.reason}, "
+                    f"retrying in {total_delay:.1f}s..."
+                )
+                await asyncio.sleep(total_delay)
+                continue
             facade.logger.error(
                 "Refusing to send message to room %s: %s",
                 room_id,
@@ -245,7 +261,7 @@ async def _send_matrix_message_with_retry(
                 jitter = rng.uniform(0, delay * 0.1)
                 total_delay = delay + jitter
                 facade.logger.warning(
-                    f"Network error sending to Matrix room {room_id} (attempt {attempt + 1}/{max_retries + 1}): {exc}, "
+                    f"Network error sending to Matrix room {room_id} (attempt {attempt + 1}/{max_retries + 1}): {type(exc).__name__}, "
                     f"retrying in {total_delay:.1f}s..."
                 )
                 await asyncio.sleep(total_delay)
