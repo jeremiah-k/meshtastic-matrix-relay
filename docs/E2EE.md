@@ -135,9 +135,10 @@ stream on key-request HTTP:
 - Recovery work is drained when the Matrix client closes, before the crypto
   store is released, so shutdown still releases the store.
 
-A successful key request does not promise decryption of already-seen events;
-decryption is retried on later sync passes. Logs carry room and event
-identifiers only — never session ids, keys, or message content.
+A successful key request does not decrypt or re-deliver events that already
+failed; MMRelay does not replay them. Only an event that arrives after the key
+is stored can decrypt. Logs carry room and event identifiers only — never
+session ids, keys, or message content.
 
 ### Message flow
 
@@ -147,8 +148,10 @@ identifiers only — never session ids, keys, or message content.
    - Encrypts if needed, then sends to Matrix
 2. **Incoming (Matrix -> Meshtastic)**
    - MMRelay receives a Matrix message (encrypted or plaintext)
-   - If encrypted and key is missing, MMRelay requests the key
-   - On a later sync, MMRelay decrypts and forwards to Meshtastic
+   - If encrypted and key is missing, MMRelay requests the key; the failed
+     event itself is not replayed
+   - Once the key is stored, a later event decrypts on the next sync pass and
+     is forwarded to Meshtastic
 
 ## Security considerations
 
@@ -467,7 +470,8 @@ key sharing has not completed.
 - Check subsequent logs for key-request activity; MMRelay requests missing keys
   automatically through the bounded scheduler (see
   [Missing-key recovery](#missing-key-recovery))
-- Let sync complete, then verify whether decryption succeeds on the next event pass
+- Let sync complete, then verify whether a newly arriving event decrypts; the
+  failed event itself is not replayed
 - If the session is invalid, authenticate again; this retains local encryption keys:
 
 ```bash
@@ -499,8 +503,11 @@ E2EE environment, not a configuration error.
 - `unknown_state` — the relay has no reliable encryption state for the room
   (for example, right after a join before the first sync completes). Let a
   sync cycle finish and send again.
-- `unconfirmable_state` — the homeserver state read timed out or failed.
-  Check homeserver reachability and retry when it answers normally.
+- `unconfirmable_state` — the homeserver state read timed out, failed at
+  transport, or answered with a transient 429/5xx. The send loop retries that
+  proof within its bounded retry budget (honoring a server cooldown that fits
+  the cap and stopping when it does not). Check homeserver reachability and
+  retry when it answers normally.
 - `plaintext_unproven` — the server answered the state read, but the response
   could not prove the room is unencrypted. Check that the relay account can
   still read the room's state (membership and permissions) and that no proxy
@@ -509,7 +516,13 @@ E2EE environment, not a configuration error.
   active one, typically during a restart or relogin. Retry once the relay has
   settled.
 
-Refused sends are not queued for later delivery.
+Refused sends are not queued for later delivery. A refusal after an earlier
+attempt of the same send (for example a send that timed out and then failed the
+state proof on retry) does not prove the earlier attempt was not delivered:
+check whether the message reached the room before resending. Mesh Beacon
+announcements are the exception to the queueing rule — a refused announcement
+stays pending and is attempted again when a matching beacon arrives, reusing
+its saved transaction id so a request that already landed is deduplicated.
 
 ### "Matrix sync poll failed" in logs
 
