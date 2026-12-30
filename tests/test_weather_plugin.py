@@ -1727,6 +1727,9 @@ class TestWeatherPlugin(unittest.IsolatedAsyncioTestCase):
                     MagicMock(room_id="!r"), mock_event, "!weather"
                 )
                 self.assertTrue(result)
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    "!r", "Sunny 25°C", formatted=False
+                )
                 self.plugin.send_matrix_reaction.assert_not_called()
 
     async def test_handle_room_message_no_parsed_command_returns_false(self):

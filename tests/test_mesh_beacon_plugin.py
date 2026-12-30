@@ -663,10 +663,10 @@ async def test_changed_offer_and_new_sender_get_new_tx_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    tx_ids: list[str] = []
+    calls: list[tuple[str, str, str]] = []
 
-    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
-        tx_ids.append(kwargs["transaction_id"])
+    async def send(room_id: str, body: str, **kwargs: Any) -> Any:
+        calls.append((room_id, body, kwargs["transaction_id"]))
         return _unconfirmed_response(room_id)
 
     plugin.send_matrix_message = AsyncMock(side_effect=send)
@@ -688,8 +688,15 @@ async def test_changed_offer_and_new_sender_get_new_tx_ids(
         _packet(_FakeBeacon(message="two"), sender=456), None, "Bob", None
     )
 
-    assert len(tx_ids) == 3
+    assert len(calls) == 3
+    tx_ids = [transaction_id for _room, _body, transaction_id in calls]
     assert len(set(tx_ids)) == 3
+    assert all(room == "!mesh:example" for room, _body, _tx in calls)
+    # Each new transaction id pairs with the announcement it belongs to:
+    # the changed offer and the new sender each get their own body.
+    assert "from **Alice**" in calls[0][1] and "> one" in calls[0][1]
+    assert "from **Alice**" in calls[1][1] and "> two" in calls[1][1]
+    assert "from **Bob**" in calls[2][1] and "> two" in calls[2][1]
     new_record, old_record = plugin._received_beacons
     assert old_record.pending_announcements == {"!mesh:example": tx_ids[1]}
     assert new_record.pending_announcements == {"!mesh:example": tx_ids[2]}

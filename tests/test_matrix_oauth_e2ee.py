@@ -408,13 +408,15 @@ async def _run_self_sign_device(
 @pytest.mark.asyncio
 async def test_oauth_self_signing_releases_crypto_store(tmp_path) -> None:
     """Self-signing cleanup releases the crypto store after the provider close."""
-    result, client, database = await _run_self_sign_device(
-        tmp_path, AsyncMock(return_value="already_signed")
-    )
+    cross_signing = AsyncMock(return_value="already_signed")
+    result, client, database = await _run_self_sign_device(tmp_path, cross_signing)
 
     assert result == "already_signed"
     assert database.closed
     client.close.assert_awaited_once()
+    cross_signing.assert_awaited_once_with(
+        client, reset_cross_signing=False, oauth_authenticated=True
+    )
 
 
 @pytest.mark.asyncio
@@ -430,6 +432,7 @@ async def test_oauth_self_signing_cancellation_still_releases_store(tmp_path) ->
     client.restore_login = MagicMock()
     client.store = SimpleNamespace(database=database)
     client.homeserver = "https://matrix.example.com"
+    cross_signing = AsyncMock(side_effect=asyncio.CancelledError())
 
     with (
         patch(
@@ -446,7 +449,7 @@ async def test_oauth_self_signing_cancellation_still_releases_store(tmp_path) ->
         ),
         patch(
             "mmrelay.matrix_utils._ensure_own_device_cross_signed",
-            AsyncMock(side_effect=asyncio.CancelledError()),
+            cross_signing,
         ),
         patch("mmrelay.matrix.oauth_e2ee.OAuthSessionManager", MagicMock()),
     ):
@@ -457,3 +460,6 @@ async def test_oauth_self_signing_cancellation_still_releases_store(tmp_path) ->
 
     assert database.closed
     client.close.assert_awaited_once()
+    cross_signing.assert_awaited_once_with(
+        client, reset_cross_signing=False, oauth_authenticated=True
+    )

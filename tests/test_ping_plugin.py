@@ -1030,6 +1030,9 @@ class TestPingPluginMatrixHandling(unittest.TestCase):
                     room, event, "bot: !ping"
                 )
                 self.assertTrue(result)
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    room.room_id, PING_RESPONSE
+                )
                 self.plugin.send_matrix_reaction.assert_not_called()
 
         asyncio.run(run_test())

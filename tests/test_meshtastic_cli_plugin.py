@@ -9,6 +9,7 @@ and reply formatting for executor results and refusals.
 
 import asyncio
 import contextlib
+import logging
 import threading
 from types import SimpleNamespace
 from typing import Any
@@ -21,6 +22,29 @@ from mmrelay.matrix_utils import _dispatch_unmapped_room_message
 from mmrelay.meshtastic_cli_executor import CliCommandError, CliCommandResult
 from mmrelay.plugins.base_plugin import BasePlugin
 from mmrelay.plugins.meshtastic_cli_plugin import Plugin, _join_execution
+
+
+class _CapturingHandler(logging.Handler):
+    """Collect formatted log output, including any exception text."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lines: list[str] = []
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.lines.append(self.format(record))
+
+
+def _capturing_logger() -> tuple[logging.Logger, list[str]]:
+    """Build a real logger whose formatted output is captured for assertions."""
+    logger = logging.getLogger("mmrelay.test.cli.disclosure")
+    logger.handlers.clear()
+    logger.setLevel(logging.DEBUG)
+    logger.propagate = False
+    handler = _CapturingHandler()
+    handler.setFormatter(logging.Formatter("%(levelname)s:%(name)s:%(message)s"))
+    logger.addHandler(handler)
+    return logger, handler.lines
 
 ADMIN_ROOM = "!admin:matrix.org"
 ADMIN_SENDER = "@alice:matrix.org"
@@ -447,7 +471,8 @@ async def test_reply_unaccepted_keeps_status_reaction_without_disclosure(
 
 async def test_reply_exception_consumes_event_without_disclosure() -> None:
     plugin = _plugin(admin_room=ADMIN_ROOM)
-    plugin.logger = MagicMock()
+    logger, captured = _capturing_logger()
+    plugin.logger = logger  # type: ignore[assignment]
     output = "secret-output-value"
     plugin._execute = MagicMock(  # type: ignore[method-assign]
         return_value=CliCommandResult(exit_code=0, output=output)
@@ -462,8 +487,12 @@ async def test_reply_exception_consumes_event_without_disclosure() -> None:
     assert await _call(plugin, _room(users={ADMIN_SENDER: 100}), command)
     plugin._execute.assert_called_once()  # type: ignore[attr-defined]
     assert "✅" in _reactions(plugin)
-    logged = repr(plugin.logger.method_calls)
+    # A real logger with a capture handler records the formatted output,
+    # including traceback text a logger.exception() call would append.
+    logged = "\n".join(captured)
     assert "not delivered" in logged
+    assert "Traceback" not in logged
+    assert "RuntimeError" not in logged
     assert output not in logged
     assert "secret-token" not in logged
     assert "raw-exception" not in logged

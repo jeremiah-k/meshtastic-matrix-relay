@@ -154,7 +154,11 @@ class TestTelemetryPluginNotices:
                     room, event, "!batteryLevel NodeX"
                 )
                 assert result
-                assert self.plugin.send_matrix_message.await_count == 1
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    "!r",
+                    "No telemetry data found for node 'NodeX'.",
+                    formatted=False,
+                )
                 self.plugin.logger.warning.assert_not_called()
                 self.plugin.logger.error.assert_not_called()
                 self.plugin.send_matrix_reaction.assert_called_once_with(
@@ -194,7 +198,11 @@ class TestTelemetryPluginNotices:
                     room, event, "!batteryLevel NodeX"
                 )
                 assert result
-                assert self.plugin.send_matrix_message.await_count == 1
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    "!r",
+                    "No telemetry data found for node 'NodeX'.",
+                    formatted=False,
+                )
                 assert self.plugin.logger.warning.call_count == 1
                 warning_args = str(self.plugin.logger.warning.call_args.args)
                 assert "!r" in warning_args
@@ -235,7 +243,11 @@ class TestTelemetryPluginNotices:
                     room, event, "!batteryLevel NodeX"
                 )
                 assert result
-                assert self.plugin.send_matrix_message.await_count == 1
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    "!r",
+                    "No telemetry data found for node 'NodeX'.",
+                    formatted=False,
+                )
                 self.plugin.logger.warning.assert_not_called()
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
