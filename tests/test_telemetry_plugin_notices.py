@@ -24,6 +24,7 @@ from nio import RoomGetStateEventError, RoomSendError, RoomSendResponse
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import mmrelay.matrix_utils
+from mmrelay.constants.messages import MSG_GRAPH_UPLOAD_FAILED
 from mmrelay.matrix_utils import ImageUploadError
 from mmrelay.plugins.telemetry_plugin import Plugin
 
@@ -334,6 +335,15 @@ class TestTelemetryPluginNotices:
                 )
                 assert result
                 assert mock_matrix_client.room_send.await_count == 1
+                mock_matrix_client.room_send.assert_awaited_once_with(
+                    room_id="!r",
+                    message_type="m.room.message",
+                    content={
+                        "msgtype": "m.notice",
+                        "body": MSG_GRAPH_UPLOAD_FAILED,
+                    },
+                    ignore_unverified_devices=True,
+                )
                 self.plugin.logger.warning.assert_not_called()
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "❌"
@@ -387,6 +397,15 @@ class TestTelemetryPluginNotices:
                 )
                 assert result
                 assert mock_matrix_client.room_send.await_count == 1
+                mock_matrix_client.room_send.assert_awaited_once_with(
+                    room_id="!r",
+                    message_type="m.room.message",
+                    content={
+                        "msgtype": "m.notice",
+                        "body": MSG_GRAPH_UPLOAD_FAILED,
+                    },
+                    ignore_unverified_devices=True,
+                )
                 assert self.plugin.logger.warning.call_count == 1
                 warning_args = str(self.plugin.logger.warning.call_args.args)
                 assert "!r" in warning_args

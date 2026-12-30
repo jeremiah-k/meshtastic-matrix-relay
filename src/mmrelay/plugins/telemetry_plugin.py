@@ -336,6 +336,7 @@ class Plugin(BasePlugin):
                         "msgtype": "m.notice",
                         "body": MSG_GRAPH_UPLOAD_FAILED,
                     },
+                    ignore_unverified_devices=True,
                 )
                 if not accepted_event_id(notice_response, room.room_id):
                     self.logger.warning(

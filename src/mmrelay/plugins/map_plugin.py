@@ -758,6 +758,7 @@ class Plugin(BasePlugin):
                         "msgtype": "m.notice",
                         "body": "Failed to generate map: Image upload failed.",
                     },
+                    ignore_unverified_devices=True,
                 )
                 if not accepted_event_id(notice_response, room.room_id):
                     self.logger.warning(
