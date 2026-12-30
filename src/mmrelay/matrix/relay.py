@@ -19,7 +19,7 @@ from mmrelay.matrix.outbound import (
     accepted_event_id,
     confirmed_room_encryption,
 )
-from mmrelay.matrix.response import http_status, matrix_errcode
+from mmrelay.matrix.response import http_status, matrix_errcode, retry_after_seconds
 
 __all__ = [
     "_get_e2ee_error_message",
@@ -122,29 +122,11 @@ def _room_send_failure_kind(
 def _finite_retry_after_seconds(response: object) -> float | None:
     """Return the server-requested retry cooldown in seconds, or ``None``.
 
-    Usable evidence is a plain ``int`` or ``float`` ``retry_after_ms`` that
-    is non-negative, not a bool, and has a finite float representation; the
-    returned float may exceed the retry loop's ``max_delay``, in which case
-    the caller must stop rather than shorten the server cooldown. A
-    non-negative integer without a float representation — the error schema
-    types the field as an unbounded integer and ``ErrorResponse.from_dict``
-    passes it through unvalidated — is reported as ``math.inf`` so the
-    over-cap comparison stops. Anything else (absent, bool, negative, or a
-    non-finite float) is no usable cooldown: the result is ``None``, and
-    this function never raises.
+    Delegates to :func:`mmrelay.matrix.response.retry_after_seconds` so the
+    send loop and the encryption-state proof read ``retry_after_ms`` the
+    same way; see that helper for the accepted evidence.
     """
-    value = getattr(response, "retry_after_ms", None)
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if value < 0:
-        return None
-    try:
-        seconds = value / 1000.0
-    except OverflowError:
-        return math.inf
-    if not math.isfinite(seconds):
-        return None
-    return seconds
+    return retry_after_seconds(response)
 
 
 def _send_failure_evidence(response: object) -> str:
@@ -176,16 +158,21 @@ async def _send_matrix_message_with_retry(
     Send a message to a Matrix room with bounded, classified retries.
 
     Every attempt first proves the room's encryption state through the
-    shared outbound policy; a refusal raises no retry and sends nothing,
-    returning `None`. Retries apply only to transient evidence: send
-    timeouts, transport errors, and typed errors whose hard HTTP status is
-    429 or 5xx. A server cooldown (`retry_after_ms`) is honored exactly
-    when it is finite, non-negative, and at most `max_delay`; a longer
-    cooldown stops without retrying or shortening it. Definitive failures
-    (other hard statuses, or an M_* errcode when no hard status is
-    available) and protocol errors stop without retry. A response proving
-    an accepted event id is returned unchanged; any other success-shaped
-    or unknown response stops unconfirmed. Exhaustion returns `None`.
+    shared outbound policy. A policy refusal raises no retry and sends
+    nothing, returning `None`; a transient proof failure (a state-read
+    timeout or transport error, or a typed 429/5xx state read reported as
+    ``unconfirmable_state``) retries the proof inside the same budget,
+    honoring a ``retry_after_ms`` cooldown that fits ``max_delay`` and
+    stopping when it exceeds the cap. Retries otherwise apply only to
+    transient evidence: send timeouts, transport errors, and typed errors
+    whose hard HTTP status is 429 or 5xx. A server cooldown
+    (`retry_after_ms`) is honored exactly when it is finite, non-negative,
+    and at most `max_delay`; a longer cooldown stops without retrying or
+    shortening it. Definitive failures (other hard statuses, or an M_*
+    errcode when no hard status is available) and protocol errors stop
+    without retry. A response proving an accepted event id is returned
+    unchanged; any other success-shaped or unknown response stops
+    unconfirmed. Exhaustion returns `None`.
 
     Parameters:
         matrix_client: The Matrix AsyncClient instance used to send the message.
@@ -217,22 +204,48 @@ async def _send_matrix_message_with_retry(
                 timeout=facade.MATRIX_ROOM_SEND_TIMEOUT,
             )
         except OutboundPolicyError as exc:
-            if exc.reason == "unconfirmable_state" and attempt < max_retries:
-                # The encryption-state read itself failed transiently (a
-                # timeout or transport error): nothing was sent, so spend the
-                # existing retry budget proving the state again. Policy
-                # refusals (inactive client, unknown state, unproven
-                # plaintext, unavailable E2EE) stay terminal.
-                delay = _retry_backoff_delay(attempt, base_delay, max_delay)
-                jitter = rng.uniform(0, delay * 0.1)
-                total_delay = delay + jitter
-                facade.logger.warning(
-                    f"Cannot confirm encryption state for Matrix room {room_id} "
-                    f"(attempt {attempt + 1}/{max_retries + 1}): {exc.reason}, "
-                    f"retrying in {total_delay:.1f}s..."
-                )
-                await asyncio.sleep(total_delay)
-                continue
+            if exc.reason == "unconfirmable_state":
+                cooldown = exc.retry_after
+                if cooldown is not None and (
+                    cooldown > max_delay or not math.isfinite(cooldown)
+                ):
+                    facade.logger.error(
+                        "Homeserver cooldown for the encryption-state read of Matrix "
+                        "room %s exceeds the %.0fs retry cap; not retrying",
+                        room_id,
+                        max_delay,
+                    )
+                    return None
+                if attempt < max_retries:
+                    # The encryption-state proof itself failed transiently (a
+                    # timeout, transport error, or typed 429/5xx state read):
+                    # nothing was sent, so spend the existing retry budget
+                    # proving the state again. A server cooldown is honored
+                    # exactly when it fits the cap. Policy refusals (inactive
+                    # client, unknown state, unproven plaintext, unavailable
+                    # E2EE) stay terminal.
+                    if cooldown is not None:
+                        facade.logger.warning(
+                            "Homeserver cooldown for the encryption-state read of "
+                            "Matrix room %s (attempt %d/%d): %s; retrying in %.1fs",
+                            room_id,
+                            attempt + 1,
+                            max_retries + 1,
+                            exc.reason,
+                            cooldown,
+                        )
+                        await asyncio.sleep(cooldown)
+                        continue
+                    delay = _retry_backoff_delay(attempt, base_delay, max_delay)
+                    jitter = rng.uniform(0, delay * 0.1)
+                    total_delay = delay + jitter
+                    facade.logger.warning(
+                        f"Cannot confirm encryption state for Matrix room {room_id} "
+                        f"(attempt {attempt + 1}/{max_retries + 1}): {exc.reason}, "
+                        f"retrying in {total_delay:.1f}s..."
+                    )
+                    await asyncio.sleep(total_delay)
+                    continue
             facade.logger.error(
                 "Refusing to send message to room %s: %s",
                 room_id,

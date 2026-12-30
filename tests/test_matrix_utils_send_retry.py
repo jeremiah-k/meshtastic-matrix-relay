@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from nio import RoomGetStateEventError
 
 import mmrelay.matrix_utils
 from mmrelay.matrix_utils import _send_matrix_message_with_retry
@@ -477,3 +478,98 @@ async def test_policy_refusal_stops_without_retry_or_state_retry():
     assert mock_client.room_send.await_count == 0
     assert mock_client.room_get_state_event.await_count == 0
     assert sleep_calls == []
+
+
+def _state_error(
+    status: int, *, room_id: str = "!room:matrix.org", retry_after_ms=None
+):
+    """Build a typed state-read error carrying a hard HTTP status."""
+    payload = {"errcode": "M_UNKNOWN", "error": "busy"}
+    if retry_after_ms is not None:
+        payload["retry_after_ms"] = retry_after_ms
+    error = RoomGetStateEventError.from_dict(payload, room_id)
+    error.http_status = status
+    error.transport_response = SimpleNamespace(status=status)
+    if retry_after_ms is not None:
+        error.retry_after_ms = retry_after_ms
+    return error
+
+
+async def test_transient_state_http_failure_retries_proof_within_budget():
+    """A typed 503 on the plaintext proof retries the read and then sends once."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        side_effect=[
+            _state_error(503),
+            _absent_encryption_event("!room:matrix.org"),
+        ]
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$sent"))
+    sleep_calls.clear()
+
+    async def _record(seconds: float = 0.0) -> None:
+        sleep_calls.append(seconds)
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record):
+        result = await _send_matrix_message_with_retry(
+            mock_client, "!room:matrix.org", {"msgtype": "m.text", "body": "hi"}
+        )
+
+    assert result is not None
+    assert mock_client.room_get_state_event.await_count == 2
+    assert mock_client.room_send.await_count == 1
+    assert len(sleep_calls) == 1  # one backoff wait, no send before the proof
+
+
+async def test_state_http_cooldown_is_honored_within_cap():
+    """A 429 state read's retry_after_ms is slept exactly when it fits the cap."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        side_effect=[
+            _state_error(429, retry_after_ms=2000),
+            _absent_encryption_event("!room:matrix.org"),
+        ]
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$sent"))
+    sleep_calls.clear()
+
+    async def _record(seconds: float = 0.0) -> None:
+        sleep_calls.append(seconds)
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record):
+        result = await _send_matrix_message_with_retry(
+            mock_client, "!room:matrix.org", {"msgtype": "m.text", "body": "hi"}
+        )
+
+    assert result is not None
+    assert sleep_calls == [2.0]
+    assert mock_client.room_send.await_count == 1
+
+
+async def test_state_http_cooldown_over_cap_stops_without_sleep():
+    """An over-cap state-read cooldown stops the send without shortening it."""
+    mock_client = MagicMock()
+    mock_client.rooms = {"!room:matrix.org": MagicMock(encrypted=False)}
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_state_error(503, retry_after_ms=60000)
+    )
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$sent"))
+    sleep_calls.clear()
+
+    async def _record(seconds: float = 0.0) -> None:
+        sleep_calls.append(seconds)
+
+    with patch("mmrelay.matrix_utils.asyncio.sleep", _record):
+        result = await _send_matrix_message_with_retry(
+            mock_client, "!room:matrix.org", {"msgtype": "m.text", "body": "hi"}
+        )
+
+    assert result is None
+    assert sleep_calls == []
+    assert mock_client.room_get_state_event.await_count == 1
+    assert mock_client.room_send.await_count == 0

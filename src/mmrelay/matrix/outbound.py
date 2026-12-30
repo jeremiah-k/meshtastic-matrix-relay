@@ -36,7 +36,7 @@ from nio import (
 )
 
 from mmrelay.constants.network import MATRIX_ROOM_SEND_TIMEOUT
-from mmrelay.matrix.response import http_status
+from mmrelay.matrix.response import http_status, retry_after_seconds
 
 __all__ = [
     "OutboundPolicyError",
@@ -83,11 +83,19 @@ class OutboundPolicyError(RuntimeError):
         reason: Stable, content-free refusal class (for example
             ``"unknown_state"``). Diagnostics may log it together with the
             room id; never log message content, keys or session ids.
+        retry_after: The server's cooldown in seconds when the state read
+            carried ``retry_after_ms`` evidence, else ``None``. Only
+            ``"unconfirmable_state"`` refusals from a transient 429/5xx
+            state read carry it; the send loop may honor it within its
+            retry cap or stop when it exceeds the cap.
     """
 
-    def __init__(self, reason: str, detail: str) -> None:
+    def __init__(
+        self, reason: str, detail: str, *, retry_after: float | None = None
+    ) -> None:
         super().__init__(detail)
         self.reason = reason
+        self.retry_after = retry_after
 
 
 def _is_active_client(client: AsyncClient) -> bool:
@@ -115,7 +123,12 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
     superseded connection), a boolean cached ``room.encrypted`` flag, and —
     before trusting plaintext — a typed ``RoomGetStateEventError`` for the
     same room with ``status_code == "M_NOT_FOUND"`` and a consistent
-    ``404`` HTTP status. An encrypted room additionally requires working
+    ``404`` HTTP status. A typed, same-room state-read error whose hard
+    HTTP status is 429 or 5xx is a transient server failure rather than
+    proof about the room: it refuses with ``unconfirmable_state`` (carrying
+    ``retry_after`` when the reply has ``retry_after_ms`` evidence) so the
+    send loop can retry the proof, and never authorizes plaintext. An
+    encrypted room additionally requires working
     E2EE and an Olm machine; a cached ``encrypted=True`` is never
     downgraded. A room missing from ``client.rooms`` fails closed,
     including right after a join: the SDK's join does not populate
@@ -171,6 +184,22 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
             and getattr(state, "status_code", None) == "M_NOT_FOUND"
             and http_status(state) == 404
         ):
+            status = http_status(state)
+            if (
+                isinstance(state, RoomGetStateEventError)
+                and getattr(state, "room_id", None) == room_id
+                and status is not None
+                and (status == 429 or 500 <= status < 600)
+            ):
+                # A typed, same-room 429/5xx is a transient server failure on
+                # the state read itself, not proof about the room: report it
+                # as unconfirmable so the send loop retries the proof within
+                # its bounded budget (honoring retry_after_ms when present).
+                raise OutboundPolicyError(
+                    "unconfirmable_state",
+                    "Cannot confirm room encryption state",
+                    retry_after=retry_after_seconds(state),
+                )
             raise OutboundPolicyError(
                 "plaintext_unproven", "Cannot confirm plaintext room state"
             )

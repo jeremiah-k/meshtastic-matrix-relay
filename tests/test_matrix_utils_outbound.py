@@ -88,6 +88,67 @@ async def test_accepts_transport_only_404_evidence():
     assert result is False
 
 
+@pytest.mark.parametrize("status", [429, 500, 503])
+async def test_same_room_transient_state_error_is_retryable_unconfirmable(status):
+    """A typed same-room 429/5xx state read reports unconfirmable_state, not proof.
+
+    The response is server-side failure evidence about the read itself, so
+    the refusal carries the retryable reason and the server's cooldown
+    instead of the terminal plaintext_unproven, and never authorizes a send.
+    """
+    client = _active_client(encrypted=False)
+    state = RoomGetStateEventError.from_dict(
+        {"errcode": "M_UNKNOWN", "error": "busy", "retry_after_ms": 2500}, ROOM_ID
+    )
+    state.http_status = status
+    state.transport_response = SimpleNamespace(status=status)
+    state.retry_after_ms = 2500
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unconfirmable_state"
+    assert exc.value.retry_after == 2.5
+
+
+async def test_same_room_transient_state_error_without_cooldown_has_no_retry_after():
+    """A 503 state read without retry_after_ms still retries on backoff."""
+    client = _active_client(encrypted=False)
+    state = RoomGetStateEventError.from_dict(
+        {"errcode": "M_UNKNOWN", "error": "busy"}, ROOM_ID
+    )
+    state.http_status = 503
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "unconfirmable_state"
+    assert exc.value.retry_after is None
+
+
+@pytest.mark.parametrize(
+    "room_name, status",
+    [("foreign_5xx", 503), ("same_room_403", 403), ("same_room_404_wrong_room", 404)],
+)
+async def test_non_retryable_state_errors_stay_terminal(room_name, status):
+    """Foreign-room 5xx and non-429/5xx same-room errors remain terminal policy refusals."""
+    client = _active_client(encrypted=False)
+    other_room = "!other:matrix.org" if room_name != "same_room_403" else ROOM_ID
+    state = RoomGetStateEventError.from_dict(
+        {"errcode": "M_FORBIDDEN", "error": "no"}, other_room
+    )
+    state.http_status = status
+    state.transport_response = SimpleNamespace(status=status)
+    client.room_get_state_event = AsyncMock(return_value=state)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "plaintext_unproven"
+
+
 async def test_raises_for_encrypted_room_without_olm():
     """An encrypted room without an Olm machine refuses with e2ee_unavailable."""
     client = _active_client(encrypted=True, olm=None)
@@ -170,7 +231,9 @@ async def test_rejects_state_answers_that_do_not_prove_plaintext(mutation):
         )
         state.http_status = 404
     elif mutation == "wrong_http_status":
-        state.http_status = 500
+        # A non-transient status cannot satisfy the 404 proof; a 429/5xx
+        # state read is the separate retryable unconfirmable_state case.
+        state.http_status = 403
     else:
         state = SimpleNamespace(content={"algorithm": "m.megolm.v1.aes-sha2"})
     client.room_get_state_event = AsyncMock(return_value=state)

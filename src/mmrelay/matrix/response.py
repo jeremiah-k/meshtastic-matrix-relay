@@ -11,6 +11,7 @@ kinds of evidence apart for every diagnostic consumer.
 
 from __future__ import annotations
 
+import math
 import re
 
 _ERRCODE_ATTRIBUTES = ("status_code", "errcode")
@@ -77,3 +78,31 @@ def matrix_errcode(response: object) -> str | None:
         if isinstance(value, str) and _ERRCODE_SHAPE.fullmatch(value):
             return value
     return None
+
+
+def retry_after_seconds(response: object) -> float | None:
+    """Return the server-requested retry cooldown in seconds, or ``None``.
+
+    Usable evidence is a plain ``int`` or ``float`` ``retry_after_ms`` that
+    is non-negative, not a bool, and has a finite float representation; the
+    returned float may exceed a caller's retry cap, in which case the caller
+    must stop rather than shorten the server cooldown. A non-negative
+    integer without a float representation — the error schema types the
+    field as an unbounded integer and ``ErrorResponse.from_dict`` passes it
+    through unvalidated — is reported as ``math.inf`` so an over-cap
+    comparison stops. Anything else (absent, bool, negative, or a non-finite
+    float) is no usable cooldown: the result is ``None``, and this function
+    never raises.
+    """
+    value = getattr(response, "retry_after_ms", None)
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if value < 0:
+        return None
+    try:
+        seconds = value / 1000.0
+    except OverflowError:
+        return math.inf
+    if not math.isfinite(seconds):
+        return None
+    return seconds
