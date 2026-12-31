@@ -400,6 +400,12 @@ async def test_successful_command_replies_with_output() -> None:
     assert "lora.region: 4" in message
     assert "⏳" in _reactions(plugin)
     assert "✅" in _reactions(plugin)
+    plugin.send_matrix_message.assert_awaited_once_with(
+        ADMIN_ROOM,
+        "✅ exit code 0\n\nlora.region: 4",
+        formatted=False,
+        reply_to_event_id="$event:matrix.org",
+    )
 
 
 async def test_failed_command_replies_with_output() -> None:
@@ -416,6 +422,12 @@ async def test_failed_command_replies_with_output() -> None:
     assert "exit code 1" in message
     assert "ERROR: no admin" in message
     assert "❌" in _reactions(plugin)
+    plugin.send_matrix_message.assert_awaited_once_with(
+        ADMIN_ROOM,
+        "❌ exit code 1\n\nERROR: no admin",
+        formatted=False,
+        reply_to_event_id="$event:matrix.org",
+    )
 
 
 async def test_reply_accepted_delivers_output_without_delivery_warning() -> None:
@@ -432,6 +444,12 @@ async def test_reply_accepted_delivers_output_without_delivery_warning() -> None
     assert "lora.region: 4" in _last_message(plugin)
     assert "✅" in _reactions(plugin)
     assert "not delivered" not in repr(plugin.logger.method_calls)
+    plugin.send_matrix_message.assert_awaited_once_with(
+        ADMIN_ROOM,
+        "✅ exit code 0\n\nlora.region: 4",
+        formatted=False,
+        reply_to_event_id="$event:matrix.org",
+    )
 
 
 @pytest.mark.parametrize(
@@ -459,6 +477,12 @@ async def test_reply_unaccepted_keeps_status_reaction_without_disclosure(
     plugin.send_matrix_message = AsyncMock(return_value=response)  # type: ignore[method-assign]
     assert await _call(plugin, _room(users={ADMIN_SENDER: 100}), command)
     plugin._execute.assert_called_once()  # type: ignore[attr-defined]
+    plugin.send_matrix_message.assert_awaited_once_with(
+        ADMIN_ROOM,
+        f"❌ exit code 7\n\n{output}",
+        formatted=False,
+        reply_to_event_id="$event:matrix.org",
+    )
     assert "❌" in _reactions(plugin)
     assert "not delivered" in repr(plugin.logger.method_calls)
     logged = repr(plugin.logger.method_calls)
@@ -486,6 +510,12 @@ async def test_reply_exception_consumes_event_without_disclosure() -> None:
     )
     assert await _call(plugin, _room(users={ADMIN_SENDER: 100}), command)
     plugin._execute.assert_called_once()  # type: ignore[attr-defined]
+    plugin.send_matrix_message.assert_awaited_once_with(
+        ADMIN_ROOM,
+        f"✅ exit code 0\n\n{output}",
+        formatted=False,
+        reply_to_event_id="$event:matrix.org",
+    )
     assert "✅" in _reactions(plugin)
     # A real logger with a capture handler records the formatted output,
     # including traceback text a logger.exception() call would append.

@@ -546,6 +546,15 @@ class TestNodesPlugin(unittest.TestCase):
                         room, event, "!nodes"
                     )
                     self.assertTrue(result)
+                    self.plugin.send_matrix_message.assert_awaited_once()
+                    await_args = self.plugin.send_matrix_message.await_args
+                    self.assertEqual(await_args.kwargs["room_id"], room.room_id)
+                    self.assertEqual(await_args.kwargs["formatted"], False)
+                    if arguments == "help":
+                        self.assertEqual(await_args.kwargs["message"], USAGE_TEXT)
+                    else:
+                        self.assertIsInstance(await_args.kwargs["message"], str)
+                        self.assertTrue(await_args.kwargs["message"])
                     self.plugin.send_matrix_reaction.assert_not_called()
 
         asyncio.run(run_test())
