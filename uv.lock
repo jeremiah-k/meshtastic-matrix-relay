@@ -1289,7 +1289,7 @@ wheels = [
 
 [[package]]
 name = "medre"
-version = "0.4.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "msgspec" },
@@ -1297,27 +1297,27 @@ dependencies = [
     { name = "pyyaml" },
     { name = "termaid" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/93/e4/6bc032bd11ba414ab68409861734f721855851847bee6cab157038b5514a/medre-0.4.0.tar.gz", hash = "sha256:5dfff18363f66abb6ddd7ddec388cfcb842c375e544cafdfd355c817ef4a769c", size = 3901333, upload-time = "2026-12-21T02:13:14.451Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/88/02/1d58a2b4c6cbe7a38a566229ab10fd52e8c98a3ed045ea2eae432cbaf8c4/medre-0.4.1.tar.gz", hash = "sha256:6d8d42dd5e52c7a66e98d01a8497574630713504e30a2e103159e5990d5ac272", size = 3904142, upload-time = "2026-12-22T03:08:00.819Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/36/8e/490c564b90296dad323369c1bf80d4b9ad8ad0c130d585de3829752f2890/medre-0.4.0-py3-none-any.whl", hash = "sha256:ffa08111d8cc41db08f52f2dbfadc5be1f56f4dcd9018f1c28036a7b2d8e082b", size = 1374595, upload-time = "2026-12-21T02:13:12.554Z" },
+    { url = "https://files.pythonhosted.org/packages/d1/e2/77ee94d97fc1d06a07d995f167551a9bdf0b28b0188ce420b468943c0ac3/medre-0.4.1-py3-none-any.whl", hash = "sha256:3857a6e804d1e94e3051b675a2f31b084660f59c1553d9b0e20083d76da98136", size = 1374646, upload-time = "2026-12-22T03:07:58.738Z" },
 ]
 
 [[package]]
 name = "medre-adapter-matrix"
-version = "0.4.0"
+version = "0.4.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "medre" },
     { name = "mindroom-nio", extra = ["e2e"] },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/63/ef/6770bd2b1fb7d5884f410e7a57844cea820058fed7509b564b3db2bdaf5b/medre_adapter_matrix-0.4.0.tar.gz", hash = "sha256:eaa15874b496ef9039285da58fa482cbd3d9520096421aa11f18d36b41407451", size = 488994, upload-time = "2026-12-21T02:17:01.972Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/cd/ec/d7bf40d5d076e0da123e2ffd1b40b48f6fa51f09c8f0662864242ca3195b/medre_adapter_matrix-0.4.1.tar.gz", hash = "sha256:c57c1d2b477fc26abe8df264221a9bac2f9d0bdd5392b997bd28f68c1182b7fd", size = 489551, upload-time = "2026-12-31T02:22:59.24Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/71/cf/a609f971d65ee8467f0d92f6ee8ca11c5f59516ba96af5acd9197a1edb79/medre_adapter_matrix-0.4.0-py3-none-any.whl", hash = "sha256:6a51c9cc77a0a664d277152e9af075c263f641b299b652ab18d73d56a22de2d3", size = 192030, upload-time = "2026-12-21T02:17:00.466Z" },
+    { url = "https://files.pythonhosted.org/packages/b4/15/395cc1d6a7eab143afe7c63f3cc7198568c4eee7d0689eb6f620319b4d45/medre_adapter_matrix-0.4.1-py3-none-any.whl", hash = "sha256:3a60c216c9341326a865ed62be9a73af70d45cd75c57f0e8aa321053820dfb31", size = 192025, upload-time = "2026-12-31T02:22:57.947Z" },
 ]
 
 [[package]]
 name = "mindroom-nio"
-version = "1.4.14"
+version = "1.5.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiofiles" },
@@ -1329,9 +1329,9 @@ dependencies = [
     { name = "pycryptodome" },
     { name = "unpaddedbase64" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1b/9b/c072f83a98358526adae1b7a1b85412271a069b4bd4a9d8a430ba89ba72e/mindroom_nio-1.4.14.tar.gz", hash = "sha256:81aa96fb15d635b863aecc85a17a7d996d566561d5e20a347436274b6b06a41d", size = 237420, upload-time = "2026-12-24T05:02:23.062Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6a/ac/4740ba6850c87ca6fe86d56571a4ef1bb7634801e4a0961a4d2e509f1b98/mindroom_nio-1.5.2.tar.gz", hash = "sha256:84bdc6bbbd04508b74b8484eb4403e1c6f84d43daa5c2cd3f565eed5a2221f8a", size = 248032, upload-time = "2026-12-28T01:28:51.59Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/4d/07/16270b5f1b105843d44f2a3da13a646fe6ddb752c9a23273d7b39b051b67/mindroom_nio-1.4.14-py3-none-any.whl", hash = "sha256:a8cea7bf8350dfd1ce295f118b0fccafa76106a8cb95bb96b9cdbad75527d666", size = 274043, upload-time = "2026-12-24T05:02:21.507Z" },
+    { url = "https://files.pythonhosted.org/packages/94/ce/a8b91c1a1d66211f21e135acdd5e3dfcdc8ddb8d01f0f8de45eaee998408/mindroom_nio-1.5.2-py3-none-any.whl", hash = "sha256:bf28fcfab0b540ead77c7868bd0044dfb4ded5f7f7dfc394d8ed3c45394b9cfa", size = 285623, upload-time = "2026-12-28T01:28:49.895Z" },
 ]
 
 [package.optional-dependencies]
@@ -1392,10 +1392,10 @@ requires-dist = [
     { name = "haversine", specifier = "==2.9.0" },
     { name = "markdown", specifier = "==3.11.5" },
     { name = "matplotlib", specifier = "==3.11.2" },
-    { name = "medre", specifier = "==0.4.0" },
-    { name = "medre-adapter-matrix", specifier = "==0.4.0" },
-    { name = "mindroom-nio", specifier = "==1.4.14" },
-    { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.4.14" },
+    { name = "medre", specifier = "==0.4.1" },
+    { name = "medre-adapter-matrix", specifier = "==0.4.1" },
+    { name = "mindroom-nio", specifier = "==1.5.2" },
+    { name = "mindroom-nio", extras = ["e2e"], marker = "extra == 'e2e'", specifier = "==1.5.2" },
     { name = "mtjk", specifier = "==2.7.11.post18" },
     { name = "mypy", marker = "extra == 'dev'", specifier = "==2.5.0" },
     { name = "nh3", specifier = "==0.3.8" },

@@ -45,7 +45,7 @@ TEST_ROOM_ID_2: Final[str] = "!room2:matrix.org"
 TEST_EVENT_ID: Final[str] = "$event123"
 
 # Expected schema version for the pinned mindroom-nio MatrixStore.
-MINDROOM_STORE_VERSION: Final[int] = 10
+MINDROOM_STORE_VERSION: Final[int] = 11
 
 # Test message delay values for message queue testing
 # These are intentionally different from production to test edge cases
