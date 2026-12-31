@@ -18,6 +18,10 @@ pytestmark = pytest.mark.integration
 # ``fcntl`` import, so every subprocess below that opens an encrypted store
 # fails before its assertions on platforms without fcntl (Windows).
 _HAS_FCNTL = importlib.util.find_spec("fcntl") is not None
+_SKIP_WITHOUT_FCNTL = pytest.mark.skipif(
+    not _HAS_FCNTL,
+    reason="nio's ordinary-store lease requires fcntl; the leased store cannot open without it",
+)
 
 
 def run_sdk(source: str, path: Path, executable: str = sys.executable) -> str:
@@ -252,6 +256,7 @@ def test_real_provider_delivers_classic_sync_callbacks_in_order(tmp_path: Path) 
     )
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_sdk_sync_error_callback_raises_and_drains_children(
     tmp_path: Path,
 ) -> None:
@@ -584,6 +589,7 @@ _STORE_READER = """
 """
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_provider_retains_crypto_trust_cursor_and_identity_on_restart(
     tmp_path: Path,
 ) -> None:
@@ -838,6 +844,7 @@ _REQUEST_ROOM_KEY_DEDUP_READER = """
 """
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_sdk_request_room_key_records_and_persists(tmp_path: Path) -> None:
     """The SDK API records and persists a key request; a manual to_device does not.
 
@@ -871,6 +878,7 @@ def test_real_sdk_request_room_key_records_and_persists(tmp_path: Path) -> None:
     ]
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_sdk_pending_room_key_request_dedups_restart(tmp_path: Path) -> None:
     """An SDK-pending key request survives restart and dedups without side effects.
 
@@ -1017,6 +1025,7 @@ _REQUEST_ROOM_KEY_TRANSPORT_RETRY = """
 """
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_sdk_connection_error_is_transient_for_recovery(tmp_path: Path) -> None:
     """A dropped connection is transient for the scheduler against the real SDK.
 
@@ -1034,6 +1043,7 @@ def test_real_sdk_connection_error_is_transient_for_recovery(tmp_path: Path) -> 
     assert evidence["http_calls"] == 3
 
 
+@_SKIP_WITHOUT_FCNTL
 @pytest.mark.skipif(
     not os.environ.get("MMRELAY_PREVIOUS_SDK_PYTHON"),
     reason="Requires an isolated previous-SDK interpreter",
@@ -1433,10 +1443,7 @@ _CLOSE_HELPER_CANCELLED_DURING_DRAIN = """
 """
 
 
-@pytest.mark.skipif(
-    not _HAS_FCNTL,
-    reason="nio's ordinary-store lease requires fcntl; the leased store cannot open without it",
-)
+@_SKIP_WITHOUT_FCNTL
 def test_close_matrix_client_releases_store_and_lease(tmp_path: Path) -> None:
     """Client cleanup releases the ordinary crypto store database and lease.
 
@@ -1662,6 +1669,7 @@ _REQUEST_ROOM_KEY_HTML_503_RETRY = """
 """
 
 
+@_SKIP_WITHOUT_FCNTL
 def test_real_sdk_html_503_retries_with_same_transaction_id(tmp_path: Path) -> None:
     """A 5xx HTML page does not poison the SDK registry against the retry.
 
