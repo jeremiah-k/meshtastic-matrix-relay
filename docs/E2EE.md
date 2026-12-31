@@ -493,7 +493,11 @@ suppressed).
 encryption state. When that proof fails, nothing is sent — no plaintext can
 leak into an unconfirmed room — and the relay logs one line with a stable,
 content-free `reason`. This is runtime evidence about the room state or the
-E2EE environment, not a configuration error.
+E2EE environment, not a configuration error. A room the client does not hold
+yet (for example one joined before the first sync response) is proven by the
+same typed state read: a same-room `404` with `M_NOT_FOUND` proves plaintext,
+and a typed 2xx `m.room.encryption` response proves encryption (still
+requiring working E2EE).
 
 **What to do** (by `reason`):
 
@@ -503,18 +507,18 @@ E2EE environment, not a configuration error.
   confirm no conflicting `matrix-nio` installation
   ([Supported provider](#supported-provider)), and verify the configured
   provider starts. On Windows, send to unencrypted rooms instead.
-- `unknown_state` — the relay has no reliable encryption state for the room
-  (for example, right after a join before the first sync completes). Let a
-  sync cycle finish and send again.
+- `unknown_state` — the client holds a room object whose cached encryption
+  flag is not a boolean. Let a sync cycle finish and send again.
 - `unconfirmable_state` — the homeserver state read timed out, failed at
   transport, or answered with a transient 429/5xx. The send loop retries that
   proof within its bounded retry budget (honoring a server cooldown that fits
   the cap and stopping when it does not). Check homeserver reachability and
   retry when it answers normally.
 - `plaintext_unproven` — the server answered the state read, but the response
-  could not prove the room is unencrypted. Check that the relay account can
-  still read the room's state (membership and permissions) and that no proxy
-  or gateway is rewriting responses.
+  could not prove the room's encryption state (neither a typed plaintext 404
+  nor a typed encrypted proof). Check that the relay account can still read
+  the room's state (membership and permissions) and that no proxy or gateway
+  is rewriting responses.
 - `inactive_client` — the send used a client instance that is no longer the
   active one, typically during a restart or relogin. Retry once the relay has
   settled.

@@ -1249,20 +1249,68 @@ async def test_relay_fails_closed_without_olm_or_known_encryption(
 @patch("mmrelay.matrix_utils.message_storage_enabled", return_value=False)
 @patch("mmrelay.matrix_utils.join_matrix_room", new_callable=AsyncMock)
 @patch("mmrelay.matrix_utils.logger")
-async def test_relay_fails_closed_when_room_unknown_after_join(
+async def test_relay_proves_missing_room_state_after_join_and_sends(
     mock_logger,
     mock_join_room,
     _mock_storage_enabled,
     mock_get_interactions,
     mock_connect_matrix,
 ):
-    """A room the client cannot see, even right after joining, is never sent to."""
+    """A mapped room joined before the first sync is proven by state read and sent."""
     mock_get_interactions.return_value = {"reactions": False, "replies": False}
 
     mock_client = MagicMock()
     mock_client.rooms = {}
     mock_client.e2ee_enabled = True
     mock_client.olm = object()
+    mock_client.room_get_state_event = AsyncMock(
+        return_value=_absent_encryption_event("!room:matrix.org")
+    )
+    mock_client.room_send = AsyncMock(return_value=_confirmed_send("$event123"))
+    mmrelay.matrix_utils.matrix_client = mock_client
+    mock_connect_matrix.return_value = mock_client
+
+    config = {
+        "meshtastic": {"meshnet_name": "mesh"},
+        "matrix_rooms": [{"id": "!room:matrix.org", "meshtastic_channel": 0}],
+    }
+    with patch("mmrelay.matrix_utils.config", config):
+        await matrix_relay(
+            "!room:matrix.org",
+            "radio",
+            "Long",
+            "Short",
+            "mesh",
+            0,
+        )
+
+    mock_join_room.assert_awaited_once()
+    mock_client.room_get_state_event.assert_awaited_once_with(
+        "!room:matrix.org", "m.room.encryption"
+    )
+    mock_client.room_send.assert_awaited_once()
+
+
+@patch("mmrelay.matrix_utils.connect_matrix")
+@patch("mmrelay.matrix_utils.get_interaction_settings")
+@patch("mmrelay.matrix_utils.message_storage_enabled", return_value=False)
+@patch("mmrelay.matrix_utils.join_matrix_room", new_callable=AsyncMock)
+@patch("mmrelay.matrix_utils.logger")
+async def test_relay_refuses_when_missing_room_state_is_unproven(
+    mock_logger,
+    mock_join_room,
+    _mock_storage_enabled,
+    mock_get_interactions,
+    mock_connect_matrix,
+):
+    """A room the client cannot see still fails closed without typed state proof."""
+    mock_get_interactions.return_value = {"reactions": False, "replies": False}
+
+    mock_client = MagicMock()
+    mock_client.rooms = {}
+    mock_client.e2ee_enabled = True
+    mock_client.olm = object()
+    mock_client.room_get_state_event = AsyncMock(return_value=None)
     mock_client.room_send = AsyncMock()
     mmrelay.matrix_utils.matrix_client = mock_client
     mock_connect_matrix.return_value = mock_client

@@ -312,6 +312,26 @@ class MockRoomGetStateEventError:
 nio_mock.RoomGetStateEventError = MockRoomGetStateEventError
 
 
+class MockRoomGetStateEventResponse:
+    """Model the SDK's typed room state-event response."""
+
+    def __init__(
+        self,
+        content: dict,
+        event_type: str,
+        state_key: str,
+        room_id: str,
+    ) -> None:
+        self.content = content
+        self.event_type = event_type
+        self.state_key = state_key
+        self.room_id = room_id
+        self.transport_response = None
+
+
+nio_mock.RoomGetStateEventResponse = MockRoomGetStateEventResponse
+
+
 # Mock ToDevice response classes for isinstance checks
 class MockToDeviceResponse:
     """Mock ToDeviceResponse for testing."""

@@ -726,19 +726,47 @@ async def test_send_image_unencrypted_room_keeps_plaintext_url():
 
 async def test_send_image_unknown_encryption_state_fails_before_upload():
     """
-    An unusable room encryption state refuses the send before any bytes leave.
+    A non-boolean cached room encryption state refuses the send before any bytes leave.
     """
-    for rooms in ({}, {"!room:example.org": SimpleNamespace(encrypted="maybe")}):
-        client = _encrypted_room_client(SimpleNamespace(content_uri="mxc://x"))
-        client.rooms = rooms
+    client = _encrypted_room_client(SimpleNamespace(content_uri="mxc://x"))
+    client.rooms = {"!room:example.org": SimpleNamespace(encrypted="maybe")}
 
-        with pytest.raises(ImageUploadError):
-            await send_image(
-                client, "!room:example.org", FakePngImage(), "location.png"
-            )
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
 
-        client.upload.assert_not_awaited()
-        client.room_send.assert_not_awaited()
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
+
+
+async def test_send_image_missing_room_is_proven_plaintext_before_upload():
+    """A room joined before the first sync is proven plaintext by its typed state answer."""
+    upload_response = upload_with("mxc://example.org/plain", 200)
+    client = _plain_room_client(upload_response)
+    client.rooms = {}
+
+    await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.room_get_state_event.assert_awaited_with(
+        "!room:example.org", "m.room.encryption"
+    )
+    assert client.room_get_state_event.await_count == 2
+    client.upload.assert_awaited_once()
+    assert client.upload.await_args.kwargs["encrypt"] is False
+    client.room_send.assert_awaited_once()
+
+
+async def test_send_image_missing_room_unproven_state_fails_before_upload():
+    """A missing room whose state read proves nothing still refuses before upload."""
+    upload_response = upload_with("mxc://example.org/plain", 200)
+    client = _plain_room_client(upload_response)
+    client.rooms = {}
+    client.room_get_state_event = AsyncMock(return_value=None)
+
+    with pytest.raises(ImageUploadError):
+        await send_image(client, "!room:example.org", FakePngImage(), "location.png")
+
+    client.upload.assert_not_awaited()
+    client.room_send.assert_not_awaited()
 
 
 async def test_send_image_refuses_room_state_from_non_active_client():
@@ -804,21 +832,29 @@ async def test_send_image_refuses_room_that_turned_encrypted_before_send():
 
 async def test_send_image_refuses_room_state_lost_before_send():
     """
-    Encrypted state that disappears from the active client during the upload
-    leaves no usable decision, so nothing is sent.
+    Encrypted state that disappears from the active client while the plaintext
+    proof now contradicts the encrypted attachment, so nothing is sent.
     """
     upload_response = upload_with("mxc://example.org/encrypted", 200)
     client = _encrypted_room_client(upload_response, dict(_ENCRYPTION_INFO))
+    client.room_get_state_event = AsyncMock(
+        return_value=absent_encryption_event("!room:example.org")
+    )
+
+    uploads: list[tuple[object, object]] = []
 
     async def drop_room_during_upload(*_args, **_kwargs):
         client.rooms.clear()
-        return upload_response, dict(_ENCRYPTION_INFO)
+        uploaded = (upload_response, dict(_ENCRYPTION_INFO))
+        uploads.append(uploaded)
+        return uploaded
 
     client.upload = drop_room_during_upload
 
     with pytest.raises(ImageUploadError):
         await send_image(client, "!room:example.org", FakePngImage(), "location.png")
 
+    assert len(uploads) == 1
     client.room_send.assert_not_awaited()
 
 
@@ -980,7 +1016,7 @@ async def test_plaintext_image_requires_confirmed_absence_of_encryption(state):
     client.room_send.assert_not_awaited()
 
 
-@pytest.mark.parametrize("change", ["encrypted", "left", "replaced"])
+@pytest.mark.parametrize("change", ["encrypted", "replaced"])
 async def test_image_encryption_rechecks_client_and_room_after_query(change):
     client = _plain_room_client(SimpleNamespace(content_uri="mxc://example.org/image"))
     client.e2ee_enabled = False
@@ -988,8 +1024,6 @@ async def test_image_encryption_rechecks_client_and_room_after_query(change):
     async def query(*args):
         if change == "encrypted":
             client.rooms["!room:example.org"].encrypted = True
-        elif change == "left":
-            client.rooms.clear()
         else:
             mmrelay.matrix_utils.matrix_client = MagicMock()
         return absent_encryption_event("!room:example.org")

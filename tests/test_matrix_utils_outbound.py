@@ -9,7 +9,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from aiohttp import ClientConnectionError
-from nio import RoomGetStateEventError, RoomSendResponse, UploadResponse
+from nio import (
+    RoomGetStateEventError,
+    RoomGetStateEventResponse,
+    RoomSendResponse,
+    UploadResponse,
+)
 
 import mmrelay.matrix_utils
 from mmrelay.matrix import outbound
@@ -50,6 +55,18 @@ def _absent_encryption_event(room_id=ROOM_ID):
         {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
     )
     response.http_status = 404
+    return response
+
+
+def _present_encryption_event(room_id=ROOM_ID, status=200):
+    """Build the typed 2xx state response proving an encryption event exists."""
+    response = RoomGetStateEventResponse(
+        {"algorithm": "m.megolm.v1.aes-sha2"},
+        "m.room.encryption",
+        "",
+        room_id,
+    )
+    response.transport_response = SimpleNamespace(status=status)
     return response
 
 
@@ -179,14 +196,47 @@ async def test_raises_for_unknown_cached_state():
     assert exc.value.reason == "unknown_state"
 
 
-async def test_raises_when_room_missing_from_client_rooms():
-    """A room absent from client.rooms fails closed, including after a join."""
+async def test_missing_room_is_proven_plaintext_by_typed_state_read():
+    """A mapped room absent from client.rooms (for example right after a join) is proven by a typed 404."""
     client = _active_client()
+    client.room_get_state_event = AsyncMock(return_value=_absent_encryption_event())
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is False
+    client.room_get_state_event.assert_awaited_once_with(ROOM_ID, "m.room.encryption")
+
+
+async def test_missing_room_is_proven_encrypted_by_typed_state_response():
+    """A typed 2xx encryption state response proves an uncached room encrypted."""
+    client = _active_client()
+    client.room_get_state_event = AsyncMock(return_value=_present_encryption_event())
+
+    result = await confirmed_room_encryption(client, ROOM_ID)
+
+    assert result is True
+
+
+async def test_missing_room_encrypted_proof_requires_e2ee():
+    """A proved-encrypted uncached room still requires working E2EE."""
+    client = _active_client(olm=None)
+    client.room_get_state_event = AsyncMock(return_value=_present_encryption_event())
 
     with pytest.raises(OutboundPolicyError) as exc:
         await confirmed_room_encryption(client, ROOM_ID)
 
-    assert exc.value.reason == "unknown_state"
+    assert exc.value.reason == "e2ee_unavailable"
+
+
+async def test_missing_room_refuses_unproven_state_answer():
+    """An uncached room with no typed plaintext or encrypted proof fails closed."""
+    client = _active_client()
+    client.room_get_state_event = AsyncMock(return_value=None)
+
+    with pytest.raises(OutboundPolicyError) as exc:
+        await confirmed_room_encryption(client, ROOM_ID)
+
+    assert exc.value.reason == "plaintext_unproven"
 
 
 async def test_raises_when_client_is_not_active():

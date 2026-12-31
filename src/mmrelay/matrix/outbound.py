@@ -31,6 +31,7 @@ from aiohttp import ClientError
 from nio import (
     AsyncClient,
     RoomGetStateEventError,
+    RoomGetStateEventResponse,
     RoomSendResponse,
     UploadResponse,
 )
@@ -105,14 +106,43 @@ def _is_active_client(client: AsyncClient) -> bool:
     return client is facade.matrix_client
 
 
+def _cached_room(client: AsyncClient, room_id: str) -> Any:
+    """Return the client's cached room object, or None when it is not known yet."""
+    rooms = getattr(client, "rooms", None)
+    return rooms.get(room_id) if isinstance(rooms, dict) else None
+
+
 def _cached_encrypted(client: AsyncClient, room_id: str) -> bool | None:
     """Return the room's cached encryption flag only when it is a boolean."""
-    rooms = getattr(client, "rooms", None)
-    room = rooms.get(room_id) if isinstance(rooms, dict) else None
+    room = _cached_room(client, room_id)
     encrypted = getattr(room, "encrypted", None)
     if isinstance(encrypted, bool):
         return encrypted
     return None
+
+
+def _is_typed_plaintext_proof(state: object, room_id: str) -> bool:
+    """Return whether a state read proves the room's encryption event is absent."""
+    return (
+        isinstance(state, RoomGetStateEventError)
+        and getattr(state, "room_id", None) == room_id
+        and getattr(state, "status_code", None) == "M_NOT_FOUND"
+        and http_status(state) == 404
+    )
+
+
+def _is_typed_encrypted_proof(state: object, room_id: str) -> bool:
+    """Return whether a state read proves the room has an encryption event."""
+    if not isinstance(state, RoomGetStateEventResponse):
+        return False
+    if getattr(state, "room_id", None) != room_id:
+        return False
+    if getattr(state, "event_type", None) != "m.room.encryption":
+        return False
+    if not isinstance(getattr(state, "content", None), dict):
+        return False
+    status = http_status(state)
+    return type(status) is int and 200 <= status <= 299
 
 
 async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
@@ -120,19 +150,22 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
 
     Requires the active Matrix client recorded by connect_matrix (a room
     object held by any other client instance may be a snapshot from a
-    superseded connection), a boolean cached ``room.encrypted`` flag, and —
-    before trusting plaintext — a typed ``RoomGetStateEventError`` for the
-    same room with ``status_code == "M_NOT_FOUND"`` and a consistent
-    ``404`` HTTP status. A typed, same-room state-read error whose hard
-    HTTP status is 429 or 5xx is a transient server failure rather than
-    proof about the room: it refuses with ``unconfirmable_state`` (carrying
-    ``retry_after`` when the reply has ``retry_after_ms`` evidence) so the
-    send loop can retry the proof, and never authorizes plaintext. An
-    encrypted room additionally requires working
-    E2EE and an Olm machine; a cached ``encrypted=True`` is never
-    downgraded. A room missing from ``client.rooms`` fails closed,
-    including right after a join: the SDK's join does not populate
-    ``rooms`` before a sync.
+    superseded connection) and either a boolean cached ``room.encrypted``
+    flag or, for a room the client does not hold yet (for example a mapped
+    room joined before the first sync response), a typed server state read
+    that proves the state: a same-room ``RoomGetStateEventError`` with
+    ``status_code == "M_NOT_FOUND"`` and a consistent ``404`` HTTP status
+    proves plaintext, and a same-room 2xx ``RoomGetStateEventResponse`` for
+    ``m.room.encryption`` proves encryption. A room present with a
+    non-boolean cached flag still fails closed as ``unknown_state``.
+
+    A typed, same-room state-read error whose hard HTTP status is 429 or 5xx
+    is a transient server failure rather than proof about the room: it
+    refuses with ``unconfirmable_state`` (carrying ``retry_after`` when the
+    reply has ``retry_after_ms`` evidence) so the send loop can retry the
+    proof, and never authorizes plaintext. An encrypted room additionally
+    requires working E2EE and an Olm machine; a cached ``encrypted=True`` or
+    a proved encryption state is never downgraded.
 
     The state read is bounded by ``MATRIX_ROOM_SEND_TIMEOUT`` and the
     helper never calls ``sync()``. A plaintext check costs one state read
@@ -145,17 +178,18 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
 
     Raises:
         OutboundPolicyError: When the active-client rule, the boolean
-            state rule, the typed plaintext proof, or the encrypted-room
-            crypto requirement cannot be satisfied.
+            state rule, the typed plaintext or encrypted proof, or the
+            encrypted-room crypto requirement cannot be satisfied.
     """
     if not _is_active_client(client):
         raise OutboundPolicyError(
             "inactive_client", "Client is not the active Matrix client"
         )
-    encrypted = _cached_encrypted(client, room_id)
-    if encrypted is None:
+    room = _cached_room(client, room_id)
+    encrypted = getattr(room, "encrypted", None)
+    if room is not None and not isinstance(encrypted, bool):
         raise OutboundPolicyError("unknown_state", "Room encryption state unavailable")
-    if not encrypted:
+    if encrypted is not True:
         try:
             state: Any = await asyncio.wait_for(
                 client.room_get_state_event(room_id, "m.room.encryption"),
@@ -173,17 +207,20 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
             raise OutboundPolicyError(
                 "inactive_client", "Client is not the active Matrix client"
             )
-        encrypted = _cached_encrypted(client, room_id)
-        if encrypted is None:
+        room_after = _cached_room(client, room_id)
+        encrypted_after = getattr(room_after, "encrypted", None)
+        if room_after is not None and not isinstance(encrypted_after, bool):
             raise OutboundPolicyError(
                 "unknown_state", "Room encryption state unavailable"
             )
-        if not encrypted and not (
-            isinstance(state, RoomGetStateEventError)
-            and getattr(state, "room_id", None) == room_id
-            and getattr(state, "status_code", None) == "M_NOT_FOUND"
-            and http_status(state) == 404
-        ):
+        if encrypted_after is True:
+            # A cached flag flipping to encrypted mid-read is never downgraded.
+            encrypted = True
+        elif _is_typed_plaintext_proof(state, room_id):
+            encrypted = False
+        elif _is_typed_encrypted_proof(state, room_id):
+            encrypted = True
+        else:
             status = http_status(state)
             if (
                 isinstance(state, RoomGetStateEventError)
@@ -210,7 +247,7 @@ async def confirmed_room_encryption(client: AsyncClient, room_id: str) -> bool:
         raise OutboundPolicyError(
             "e2ee_unavailable", "Encrypted room requires working Matrix E2EE"
         )
-    return encrypted
+    return encrypted is True
 
 
 def accepted_event_id(response: object, room_id: str) -> str | None:
