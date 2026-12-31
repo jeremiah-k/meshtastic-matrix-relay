@@ -1039,6 +1039,96 @@ async def test_missing_session_recovery_bounds_pending_observations():
     await recovery.drain()
 
 
+async def test_missing_session_recovery_drops_new_request_at_sdk_pending_cap():
+    """A full SDK pending-request registry drops new recoveries with one warning."""
+    from mmrelay.matrix.key_recovery import MissingSessionRecovery
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {
+        "other-a": SimpleNamespace(room_id="!other:example.org"),
+        "other-b": SimpleNamespace(room_id="!other:example.org"),
+    }
+    transmitted: list[str] = []
+
+    async def request_room_key(event, tx_id=None):
+        transmitted.append(event.session_id)
+        return None
+
+    client.request_room_key = request_room_key
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(client, logger, max_pending=2)
+
+    recovery.request(_make_session_event("session-new"), "!room:example.org")
+    await _pump_loops()
+    recovery.request(_make_session_event("session-new-2"), "!room:example.org")
+    await _pump_loops()
+
+    assert transmitted == []
+    capacity_warnings = [
+        call
+        for call in logger.warning.call_args_list
+        if call.args and "Key recovery limit reached" in str(call.args[0])
+    ]
+    assert len(capacity_warnings) == 1  # rate-limited
+    assert logger.debug.called
+    await recovery.drain()
+
+
+async def test_missing_session_recovery_drops_queued_work_when_sdk_pending_fills():
+    """Queued recoveries re-check the SDK pending cap before transmitting."""
+    from mmrelay.matrix.key_recovery import (
+        MissingSessionRecovery,
+        RoomKeyRequestResponse,
+    )
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    registry: dict[str, Any] = {}
+    client.outgoing_key_requests = registry
+    loop = asyncio.get_running_loop()
+    barrier = loop.create_future()
+    attempts: list[str] = []
+
+    async def request_room_key(event, tx_id=None):
+        attempts.append(event.session_id)
+        # Simulate the SDK recording this accepted request as pending.
+        registry[f"pending-{event.session_id}"] = SimpleNamespace(
+            room_id="!room:example.org"
+        )
+        if event.session_id == "session-first":
+            await barrier
+        response = RoomKeyRequestResponse(
+            tx_id, event.session_id, "!room:example.org", "m.megolm.v1.aes-sha2"
+        )
+        response.transport_response = SimpleNamespace(status=200)
+        return response
+
+    client.request_room_key = request_room_key
+    logger = MagicMock()
+    recovery = MissingSessionRecovery(
+        client, logger, max_active=1, max_waiting=2, max_pending=1
+    )
+
+    recovery.request(_make_session_event("session-first"), "!room:example.org")
+    recovery.request(_make_session_event("session-queued"), "!room:example.org")
+    await _await_condition(lambda: attempts == ["session-first"])
+    barrier.set_result(None)
+    await _await_condition(lambda: not recovery._active)
+    await _pump_loops()
+    await recovery.drain()
+
+    assert attempts == ["session-first"]  # the queued session never transmitted
+    capacity_warnings = [
+        call
+        for call in logger.warning.call_args_list
+        if call.args and "Key recovery limit reached" in str(call.args[0])
+    ]
+    assert len(capacity_warnings) == 1
+
+
 async def test_missing_session_recovery_drain_cancels_and_stops_admission():
     """Drain cancels in-flight work, drops queued work, and blocks new admissions."""
     from mmrelay.matrix.key_recovery import MissingSessionRecovery
@@ -1336,6 +1426,7 @@ async def test_success_typed_5xx_discards_false_sdk_pending_entry_before_retry()
     for its own room and then retries with the same transaction id.
     """
     from mmrelay.matrix.key_recovery import (
+        LocalProtocolError,
         MissingSessionRecovery,
         RoomKeyRequestResponse,
     )

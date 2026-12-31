@@ -122,6 +122,9 @@ stream on key-request HTTP:
 
 - At most four key requests run concurrently; at most 32 sessions wait in the
   queue, and overflow is dropped with a rate-limited warning.
+- At most 32 outstanding key requests are admitted across the SDK's persistent
+  registry; while the registry is at that cap, new and queued recoveries are
+  dropped with a rate-limited warning instead of growing it further.
 - Each recovery run gets at most three attempts, about ten seconds each, with
   transient transport failures retried inside that budget under one
   transaction id per run; a later decryption failure starts a fresh run with

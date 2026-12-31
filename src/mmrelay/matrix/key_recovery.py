@@ -218,6 +218,12 @@ _RATE_LIMIT_SECONDS = 300.0
 # practice; the cap only backstops a pathological registry.
 _PENDING_OBSERVATIONS_LIMIT = 32
 
+# Admission cap on the SDK's persistent outstanding-key-request registry. The
+# SDK keeps one registry entry (and one stored row) per accepted request until
+# the key arrives; active/waiting bounds alone would let the registry grow for
+# the process lifetime while events keep naming new session ids.
+_MAX_SDK_PENDING_REQUESTS = 32
+
 # Drain waits at most this long for cancelled recoveries to unwind. A task
 # parked inside the SDK transport's OAuth token rotation is shielded from
 # cancellation there and cannot die until the rotation completes; waiting
@@ -274,6 +280,7 @@ class MissingSessionRecovery:
         max_waiting: int = 32,
         max_attempts: int = 3,
         attempt_timeout: float = 10.0,
+        max_pending: int = _MAX_SDK_PENDING_REQUESTS,
     ) -> None:
         # The client is held weakly: the registry below keys schedulers
         # weakly by the same client, so a scheduler that referenced its
@@ -284,12 +291,14 @@ class MissingSessionRecovery:
         self._max_waiting = max_waiting
         self._max_attempts = max_attempts
         self._attempt_timeout = attempt_timeout
+        self._max_pending = max_pending
         self._active: dict[tuple[str, str], asyncio.Task[None]] = {}
         self._waiting: OrderedDict[tuple[str, str], tuple[Any, str]] = OrderedDict()
         self._pending_observations: dict[tuple[str, str], int] = {}
         self._admitting = True
         self._overflow_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
         self._pending_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
+        self._pending_capacity_limiter = _RateLimiter(_RATE_LIMIT_SECONDS)
 
     def _client_object(self) -> Any:
         """Return the bound client, or None once it has been collected."""
@@ -326,6 +335,9 @@ class MissingSessionRecovery:
             return
         if self._is_sdk_pending(session_id, room_id):
             self._observe_pending(key, event, room_id)
+            return
+        if self._sdk_pending_full():
+            self._log_pending_capacity(event, room_id)
             return
         client = self._client_object()
         if client is None:
@@ -398,6 +410,27 @@ class MissingSessionRecovery:
             return {}
         requests = getattr(client, "outgoing_key_requests", None)
         return requests if isinstance(requests, dict) else {}
+
+    def _sdk_pending_full(self) -> bool:
+        """Return whether the SDK's persistent pending-request registry is at the cap."""
+        return len(self._sdk_pending_requests()) >= self._max_pending
+
+    def _log_pending_capacity(self, event: Any, room_id: str) -> None:
+        """Report a recovery dropped because the SDK registry is at its cap."""
+        if self._pending_capacity_limiter.allow():
+            self._logger.warning(
+                "Key recovery limit reached (%d SDK-pending key requests); "
+                "dropping new decryption recovery for room %r (event %s) "
+                "until pending requests resolve",
+                self._max_pending,
+                room_id,
+                _event_id(event),
+            )
+        else:
+            self._logger.debug(
+                "Key recovery limit reached; dropped recovery for event %s",
+                _event_id(event),
+            )
 
     def _is_sdk_pending(self, session_id: str, room_id: str) -> bool:
         """Return whether the SDK already holds this room's key request.
@@ -521,6 +554,9 @@ class MissingSessionRecovery:
             return
         tx_id = str(uuid.uuid4())
         try:
+            if self._sdk_pending_full():
+                self._log_pending_capacity(event, room_id)
+                return
             for attempt in range(self._max_attempts):
                 is_last_attempt = attempt >= self._max_attempts - 1
                 try:
