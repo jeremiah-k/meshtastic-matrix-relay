@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
+from mmrelay.matrix.auth_input import LoginInputError
 from mmrelay.matrix_utils import (
     NioLocalTransportError,
     NioLoginError,
@@ -40,11 +41,15 @@ async def test_login_matrix_bot_discovery_response_unexpected_no_attr(
 
     mock_discovery_client.discovery_info.return_value = object()
     mock_discovery_client.close = AsyncMock()
+    discovery_database = _FakeStoreDatabase()
+    mock_discovery_client.store = SimpleNamespace(database=discovery_database)
     mock_main_client.login.return_value = MagicMock(
         access_token="token", device_id="dev", user_id="@user:matrix.org"
     )
     mock_main_client.whoami.return_value = MagicMock(user_id="@user:matrix.org")
     mock_main_client.close = AsyncMock()
+    main_database = _FakeStoreDatabase()
+    mock_main_client.store = SimpleNamespace(database=main_database)
 
     with (
         patch("mmrelay.matrix_utils.DiscoveryInfoResponse", type("Resp", (), {})),
@@ -62,6 +67,8 @@ async def test_login_matrix_bot_discovery_response_unexpected_no_attr(
         )
 
     assert result is True
+    assert discovery_database.closed
+    assert main_database.closed
     assert any(
         "Server discovery returned unexpected response type" in call.args[0]
         for call in mock_logger.warning.call_args_list
@@ -492,16 +499,27 @@ async def test_login_matrix_bot_type_error_specific_message(mock_input, mock_get
         patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
         patch("mmrelay.matrix_utils.logger") as mock_logger,
     ):
-        mock_client = AsyncMock()
-        mock_client.login.side_effect = TypeError(
+        mock_discovery_client = AsyncMock()
+        mock_discovery_client.discovery_info.return_value = SimpleNamespace(
+            homeserver_url="https://matrix.org"
+        )
+        mock_discovery_client.close = AsyncMock()
+        discovery_database = _FakeStoreDatabase()
+        mock_discovery_client.store = SimpleNamespace(database=discovery_database)
+        mock_main_client = AsyncMock()
+        mock_main_client.login.side_effect = TypeError(
             "'>=' not supported between instances of 'str' and 'int'"
         )
-        mock_client.close = AsyncMock()
-        mock_async_client.return_value = mock_client
+        mock_main_client.close = AsyncMock()
+        main_database = _FakeStoreDatabase()
+        mock_main_client.store = SimpleNamespace(database=main_database)
+        mock_async_client.side_effect = [mock_discovery_client, mock_main_client]
 
         result = await login_matrix_bot()
 
     assert result is False
+    assert discovery_database.closed
+    assert main_database.closed
     assert any(
         "Matrix-nio library error during login" in call.args[0]
         for call in mock_logger.error.call_args_list
@@ -664,6 +682,8 @@ async def test_login_matrix_bot_save_credentials_failure_triggers_cleanup(
     )
     mock_main_client.whoami.return_value = MagicMock(user_id="@user:matrix.org")
     mock_main_client.close = AsyncMock(side_effect=OSError("close-fail"))
+    main_database = _FakeStoreDatabase()
+    mock_main_client.store = SimpleNamespace(database=main_database)
 
     with (
         patch(
@@ -682,11 +702,186 @@ async def test_login_matrix_bot_save_credentials_failure_triggers_cleanup(
         )
 
     assert result is False
+    assert main_database.closed
     mock_logger.exception.assert_any_call("Error during login")
     assert any(
         "Ignoring error during client cleanup" in call.args[0]
         for call in mock_logger.debug.call_args_list
     )
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+@patch(
+    "mmrelay.matrix_utils._ensure_own_device_cross_signed",
+    AsyncMock(side_effect=asyncio.CancelledError()),
+)
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils._normalize_bot_user_id", return_value="@user:matrix.org")
+async def test_login_matrix_bot_cancellation_closes_crypto_store(
+    _mock_normalize,
+    _mock_ssl_context,
+    mock_async_client,
+    tmp_path,
+):
+    """A cancelled E2EE login still releases the client's crypto store database."""
+    from types import SimpleNamespace
+
+    database = _FakeStoreDatabase()
+    mock_discovery_client = AsyncMock()
+    mock_main_client = AsyncMock()
+    mock_async_client.side_effect = [mock_discovery_client, mock_main_client]
+
+    mock_discovery_client.discovery_info.return_value = SimpleNamespace(
+        homeserver_url="https://matrix.org"
+    )
+    mock_discovery_client.close = AsyncMock()
+    mock_main_client.login.return_value = MagicMock(
+        access_token="token", device_id="DEV", user_id="@user:matrix.org"
+    )
+    mock_main_client.whoami.return_value = MagicMock(user_id="@user:matrix.org")
+    mock_main_client.close = AsyncMock()
+    mock_main_client.store = SimpleNamespace(database=database)
+
+    with (
+        patch("mmrelay.matrix_utils.save_credentials"),
+        patch("mmrelay.config.load_config", return_value={}),
+        patch("mmrelay.config.is_e2ee_enabled", return_value=True),
+        patch(
+            "mmrelay.config.get_e2ee_store_dir", return_value=str(tmp_path / "store")
+        ),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.logger"),
+    ):
+        with pytest.raises(asyncio.CancelledError):
+            await login_matrix_bot(
+                homeserver=TEST_HOMESERVER,
+                username=TEST_USERNAME,
+                password=TEST_PASSWORD,
+                logout_others=False,
+            )
+
+    assert database.closed
+    mock_main_client.close.assert_awaited_once()
+
+
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils._normalize_bot_user_id", return_value="@user:matrix.org")
+async def test_login_matrix_bot_credentials_path_failure_closes_crypto_store(
+    _mock_normalize,
+    _mock_ssl_context,
+    mock_async_client,
+):
+    """A login that cannot resolve the credentials save path still releases the store."""
+    from types import SimpleNamespace
+
+    database = _FakeStoreDatabase()
+    mock_discovery_client = AsyncMock()
+    mock_main_client = AsyncMock()
+    mock_async_client.side_effect = [mock_discovery_client, mock_main_client]
+
+    mock_discovery_client.discovery_info.return_value = SimpleNamespace(
+        homeserver_url="https://matrix.org"
+    )
+    mock_discovery_client.close = AsyncMock()
+    mock_main_client.login.return_value = MagicMock(
+        access_token="token", device_id="DEV", user_id="@user:matrix.org"
+    )
+    mock_main_client.whoami.return_value = MagicMock(user_id="@user:matrix.org")
+    mock_main_client.close = AsyncMock()
+    mock_main_client.store = SimpleNamespace(database=database)
+
+    with (
+        patch("mmrelay.matrix_utils.save_credentials"),
+        patch("mmrelay.matrix_utils._resolve_credentials_save_path", return_value=None),
+        patch("mmrelay.config.load_config", return_value={}),
+        patch("mmrelay.config.is_e2ee_enabled", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.logger") as mock_logger,
+    ):
+        result = await login_matrix_bot(
+            homeserver=TEST_HOMESERVER,
+            username=TEST_USERNAME,
+            password=TEST_PASSWORD,
+            logout_others=False,
+        )
+
+    assert result is False
+    assert database.closed
+    mock_logger.error.assert_any_call("Could not resolve credentials save path")
+    mock_main_client.close.assert_awaited_once()
+
+
+@patch(
+    "mmrelay.matrix_utils._ensure_own_device_cross_signed",
+    AsyncMock(side_effect=LoginInputError("Invalid Matrix username.")),
+)
+@patch("mmrelay.matrix_utils.AsyncClient")
+@patch("mmrelay.matrix_utils._create_ssl_context", return_value=None)
+@patch("mmrelay.matrix_utils._normalize_bot_user_id", return_value="@user:matrix.org")
+async def test_login_matrix_bot_login_input_error_with_client_closes_crypto_store(
+    _mock_normalize,
+    _mock_ssl_context,
+    mock_async_client,
+    tmp_path,
+):
+    """The defensive LoginInputError branch releases the store when a client exists.
+
+    LoginInputError is raised from input normalization before any client is
+    created, so this scenario forces the post-client raise through the E2EE
+    cross-signing hook to pin the branch that closes a live client.
+    """
+    from types import SimpleNamespace
+
+    database = _FakeStoreDatabase()
+    mock_discovery_client = AsyncMock()
+    mock_main_client = AsyncMock()
+    mock_async_client.side_effect = [mock_discovery_client, mock_main_client]
+
+    mock_discovery_client.discovery_info.return_value = SimpleNamespace(
+        homeserver_url="https://matrix.org"
+    )
+    mock_discovery_client.close = AsyncMock()
+    mock_main_client.login.return_value = MagicMock(
+        access_token="token", device_id="DEV", user_id="@user:matrix.org"
+    )
+    mock_main_client.whoami.return_value = MagicMock(user_id="@user:matrix.org")
+    mock_main_client.close = AsyncMock()
+    mock_main_client.store = SimpleNamespace(database=database)
+
+    with (
+        patch("mmrelay.matrix_utils.save_credentials"),
+        patch("mmrelay.config.load_config", return_value={}),
+        patch("mmrelay.config.is_e2ee_enabled", return_value=True),
+        patch(
+            "mmrelay.config.get_e2ee_store_dir", return_value=str(tmp_path / "store")
+        ),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.logger"),
+    ):
+        result = await login_matrix_bot(
+            homeserver=TEST_HOMESERVER,
+            username=TEST_USERNAME,
+            password=TEST_PASSWORD,
+            logout_others=False,
+        )
+
+    assert result is False
+    assert database.closed
+    mock_main_client.close.assert_awaited_once()
 
 
 @patch("mmrelay.matrix_utils.AsyncClient")
@@ -708,6 +903,8 @@ async def test_login_matrix_bot_login_timeout(
     mock_discovery_client.close = AsyncMock()
     mock_main_client.login.side_effect = asyncio.TimeoutError
     mock_main_client.close = AsyncMock()
+    main_database = _FakeStoreDatabase()
+    mock_main_client.store = SimpleNamespace(database=main_database)
 
     with (
         patch("mmrelay.config.load_config", return_value={}),
@@ -723,6 +920,7 @@ async def test_login_matrix_bot_login_timeout(
         )
 
     assert result is False
+    assert main_database.closed
     assert any(
         "Login timed out after" in call.args[0]
         for call in mock_logger.exception.call_args_list
@@ -763,6 +961,8 @@ async def test_login_matrix_bot_login_exception_guidance(
     mock_discovery_client.close = AsyncMock()
     mock_main_client.login.side_effect = exc
     mock_main_client.close = AsyncMock()
+    main_database = _FakeStoreDatabase()
+    mock_main_client.store = SimpleNamespace(database=main_database)
 
     with (
         patch("mmrelay.config.load_config", return_value={}),
@@ -778,6 +978,7 @@ async def test_login_matrix_bot_login_exception_guidance(
         )
 
     assert result is False
+    assert main_database.closed
     assert any(
         expected_log in call.args[0] for call in mock_logger.error.call_args_list
     )
@@ -827,6 +1028,8 @@ async def test_login_matrix_bot_login_response_status_codes(
         access_token=None, status_code=status_code, message=message
     )
     mock_main_client.close = AsyncMock()
+    main_database = _FakeStoreDatabase()
+    mock_main_client.store = SimpleNamespace(database=main_database)
 
     with (
         patch("mmrelay.config.load_config", return_value={}),
@@ -842,6 +1045,7 @@ async def test_login_matrix_bot_login_response_status_codes(
         )
 
     assert result is False
+    assert main_database.closed
     assert any(
         expected_log in call.args[0] for call in mock_logger.error.call_args_list
     )

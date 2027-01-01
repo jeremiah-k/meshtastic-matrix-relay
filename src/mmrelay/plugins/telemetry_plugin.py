@@ -245,11 +245,23 @@ class Plugin(BasePlugin):
                         else [node_data_rows]
                     )
                 else:
-                    await self.send_matrix_message(
+                    from mmrelay.matrix.outbound import accepted_event_id
+
+                    notice_response = await self.send_matrix_message(
                         room.room_id,
                         f"No telemetry data found for node '{node}'.",
                         formatted=False,
                     )
+                    if notice_response is not None and not accepted_event_id(
+                        notice_response, room.room_id
+                    ):
+                        # Best effort exactly once: report the unconfirmed
+                        # notice and never retry or claim delivery.
+                        self.logger.warning(
+                            "Telemetry fallback notice for room %s was not "
+                            "confirmed by the response; not retrying",
+                            room.room_id,
+                        )
                     await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
                     return True
             else:
@@ -302,14 +314,36 @@ class Plugin(BasePlugin):
                 )
             except ImageUploadError:
                 self.logger.exception("Failed to send telemetry graph")
-                await matrix_client.room_send(
+                from mmrelay.matrix.outbound import (
+                    OutboundPolicyError,
+                    accepted_event_id,
+                    confirmed_room_encryption,
+                )
+
+                try:
+                    await confirmed_room_encryption(matrix_client, room.room_id)
+                except OutboundPolicyError as exc:
+                    self.logger.error(
+                        "Suppressing telemetry failure notice for room %s: %s",
+                        room.room_id,
+                        exc.reason,
+                    )
+                    return True
+                notice_response = await matrix_client.room_send(
                     room_id=room.room_id,
                     message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
                     content={
                         "msgtype": "m.notice",
                         "body": MSG_GRAPH_UPLOAD_FAILED,
                     },
+                    ignore_unverified_devices=True,
                 )
+                if not accepted_event_id(notice_response, room.room_id):
+                    self.logger.warning(
+                        "Telemetry failure notice for room %s was not "
+                        "confirmed by the response; not retrying",
+                        room.room_id,
+                    )
                 await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
                 return True
             await self.send_matrix_reaction(room.room_id, event.event_id, "✅")

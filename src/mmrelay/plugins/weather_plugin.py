@@ -1010,12 +1010,15 @@ class Plugin(BasePlugin):
                 full_forecast = f"{terrestrial} | {marine}"
             else:
                 full_forecast = terrestrial
-            await self.send_matrix_message(
+            send_result = await self.send_matrix_message(
                 room.room_id,
                 full_forecast,
                 formatted=False,
             )
-            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
+            from mmrelay.matrix.outbound import accepted_event_id
+
+            if accepted_event_id(send_result, room.room_id) is not None:
+                await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
             return True
         except Exception:
             self.logger.exception("Error handling weather command")

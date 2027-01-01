@@ -21,6 +21,7 @@ from nio import (
     RoomMessageEmote,
     RoomMessageNotice,
     RoomMessageText,
+    SyncError,
 )
 from nio.events.room_events import RoomMemberEvent
 
@@ -59,6 +60,8 @@ from mmrelay.constants.network import (
 from mmrelay.constants.queue import DEFAULT_MESSAGE_DELAY
 from mmrelay.db_utils import initialize_database, wipe_message_map
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.client_lifecycle import close_matrix_client
+from mmrelay.matrix.sync_failure import SyncPollFailed, cooldown_seconds, on_sync_error
 from mmrelay.matrix_utils import InviteMemberEvent  # type: ignore[attr-defined]
 from mmrelay.matrix_utils import (
     connect_matrix,
@@ -227,6 +230,15 @@ async def _ready_heartbeat(shutdown_event: asyncio.Event) -> None:
             continue
 
 
+def _sync_task_ended_with_poll_failure(
+    sync_task: asyncio.Task[Any] | None,
+) -> bool:
+    """Return True when a finished sync task only reported a transient poll failure."""
+    if sync_task is None or not sync_task.done() or sync_task.cancelled():
+        return False
+    return isinstance(sync_task.exception(), SyncPollFailed)
+
+
 async def _wait_for_startup_drain_completion(
     shutdown_event: asyncio.Event,
     sync_task: asyncio.Task[Any] | None = None,
@@ -257,7 +269,8 @@ async def _wait_for_startup_drain_completion(
         if drain_complete_event.is_set():
             return
         if sync_task is not None and sync_task.done():
-            return
+            if not _sync_task_ended_with_poll_failure(sync_task):
+                return
         try:
             await asyncio.wait_for(
                 shutdown_event.wait(),
@@ -599,14 +612,15 @@ async def main(config: dict[str, Any]) -> None:
 
     async def _close_matrix_client_best_effort(*, context: str) -> None:
         """
-        Close the Matrix client without aborting remaining shutdown work.
+        Close the Matrix client and release its crypto store without aborting remaining shutdown work.
         """
         if matrix_client is None:
             return
         matrix_logger.info("Closing Matrix client...")
         try:
             await asyncio.wait_for(
-                matrix_client.close(), timeout=MATRIX_CLIENT_CLOSE_TIMEOUT_SECS
+                close_matrix_client(matrix_client, matrix_logger),
+                timeout=MATRIX_CLIENT_CLOSE_TIMEOUT_SECS,
             )
         except asyncio.TimeoutError:
             matrix_logger.error(
@@ -816,6 +830,15 @@ async def main(config: dict[str, Any]) -> None:
         # Add InviteMemberEvent callback to automatically join mapped rooms on invite
         matrix_client.add_event_callback(
             cast(Any, on_invite), cast(Any, (InviteMemberEvent,))
+        )
+
+        # Surface returned sync errors to the supervisor: the SDK delivers a
+        # failed poll to response callbacks as a SyncError and keeps polling
+        # on its own, so without this registration the supervisor never
+        # observes the failure. Registered once per client, before the sync
+        # supervision loop, so a restarted loop never accumulates callbacks.
+        matrix_client.add_response_callback(
+            cast(Any, on_sync_error), cast(Any, SyncError)
         )
 
         # Handle signals differently based on the platform
@@ -1117,11 +1140,24 @@ async def main(config: dict[str, Any]) -> None:
                                 "Skipping readiness publication because shutdown was requested during startup"
                             )
                             startup_ready_skipped_logged = True
-                    elif sync_task.done():
-                        # Do not publish readiness after an early sync failure.
-                        # The sync outcome is handled by the standard loop below.
+                    elif sync_task.done() and not _sync_task_ended_with_poll_failure(
+                        sync_task
+                    ):
+                        # Do not publish readiness after a non-retryable early
+                        # sync failure. The sync outcome is handled by the
+                        # standard loop below. A returned SyncError surfaced as
+                        # SyncPollFailed is a transient poll failure retried by
+                        # the supervisor; it must not couple startup readiness
+                        # to the homeserver's poll cooldown.
                         pass
                     else:
+                        # Readiness reflects startup and queue health, not
+                        # delivery of any Matrix message or a successful Matrix
+                        # poll. Once written it is never revoked by later
+                        # sync-poll failures; the supervisor below retries
+                        # those on its own cadence. Transient returned poll
+                        # failures do not withhold the marker; shutdown and
+                        # genuine early failures still do.
                         await asyncio.to_thread(_write_ready_file)
                         if shutdown_event.is_set():
                             # Avoid publishing stale readiness if shutdown raced
@@ -1132,10 +1168,14 @@ async def main(config: dict[str, Any]) -> None:
                                     "Skipping readiness publication because shutdown was requested during startup"
                                 )
                                 startup_ready_skipped_logged = True
-                        elif sync_task.done():
+                        elif (
+                            sync_task.done()
+                            and not _sync_task_ended_with_poll_failure(sync_task)
+                        ):
                             # Sync failed while ready-file write was in flight.
                             # Remove stale readiness marker and let failure
-                            # handling below process the sync outcome.
+                            # handling below process the sync outcome. A
+                            # transient poll failure keeps the marker.
                             await asyncio.to_thread(_remove_ready_file)
                         else:
                             logger.info("Relay startup complete")
@@ -1194,6 +1234,28 @@ async def main(config: dict[str, Any]) -> None:
                         sync_task._exception_consumed = True  # type: ignore[attr-defined]
                         try:
                             await asyncio.wait_for(shutdown_event.wait(), timeout=5.0)
+                        except asyncio.TimeoutError:
+                            pass
+                    except SyncPollFailed as exc:
+                        # A returned SyncError surfaced by the response
+                        # callback. Wait out the server's retry cooldown
+                        # (never shorter than the floor below), interruptibly
+                        # by shutdown, then resume polling. This is a failed
+                        # poll, not lost credentials: the session is kept and
+                        # no re-authentication is attempted.
+                        sync_task._exception_consumed = True  # type: ignore[attr-defined]
+                        wait_seconds = cooldown_seconds(exc.retry_after)
+                        matrix_logger.warning(
+                            "Matrix sync poll failed (status=%s, errcode=%s); "
+                            "retrying in %.1f seconds",
+                            exc.status,
+                            exc.errcode,
+                            wait_seconds,
+                        )
+                        try:
+                            await asyncio.wait_for(
+                                shutdown_event.wait(), timeout=wait_seconds
+                            )
                         except asyncio.TimeoutError:
                             pass
                     except (ConnectionError, OSError, RuntimeError, ValueError):

@@ -52,6 +52,12 @@ class _FallbackLogoutError(Exception):
     pass
 
 
+class _FallbackLogoutResponse:
+    """Stand-in for ``nio.responses.LogoutResponse`` when matrix-nio is absent."""
+
+    pass
+
+
 class _FallbackLocalTransportError(Exception):
     pass
 
@@ -71,6 +77,7 @@ class _FallbackRemoteProtocolError(Exception):
 AsyncClient: Any = None
 LoginError: type[Any] = _FallbackLoginError
 LogoutError: type[Any] = _FallbackLogoutError
+LogoutResponse: type[Any] = _FallbackLogoutResponse
 LocalTransportError: type[Any] = _FallbackLocalTransportError
 RemoteTransportError: type[Any] = _FallbackRemoteTransportError
 LocalProtocolError: type[Any] = _FallbackLocalProtocolError
@@ -90,12 +97,14 @@ try:
     from nio.exceptions import RemoteTransportError as _RemoteTransportError
     from nio.responses import LoginError as _LoginError
     from nio.responses import LogoutError as _LogoutError
+    from nio.responses import LogoutResponse as _LogoutResponse
 except ImportError:
     pass
 else:
     AsyncClient = _AsyncClient
     LoginError = _LoginError
     LogoutError = _LogoutError
+    LogoutResponse = _LogoutResponse
     LocalTransportError = _LocalTransportError
     RemoteTransportError = _RemoteTransportError
     LocalProtocolError = _LocalProtocolError
@@ -130,6 +139,8 @@ from mmrelay.constants.network import (
     HTTP_STATUS_UNAUTHORIZED,
 )
 from mmrelay.log_utils import get_logger
+from mmrelay.matrix.client_lifecycle import close_matrix_client
+from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 
 logger: logging.Logger | None = None
 
@@ -452,32 +463,35 @@ def _handle_matrix_error(
 
     # Handle specific Matrix-nio exceptions
     if isinstance(error, (LoginError, LogoutError)):
-        errcode = getattr(error, "errcode", None)
         status_code = getattr(error, "status_code", None)
-        status_text = (
-            str(status_code).strip().lower() if status_code is not None else ""
-        )
         raw_message_obj = getattr(error, "message", None)
         raw_message = (
             str(raw_message_obj).strip() if raw_message_obj is not None else ""
         )
-        message_text = raw_message.lower()
-        parsed_status_code: int | None = None
+        legacy_status: int | None = None
         if status_code is not None:
             try:
-                parsed_status_code = int(status_code)
+                legacy_status = int(status_code)
             except (TypeError, ValueError):
-                parsed_status_code = None
+                legacy_status = None
+        status_conflict = http_status_conflict(error)
+        hard_status = http_status(error)
+        effective_status = (
+            None
+            if status_conflict
+            else (hard_status if hard_status is not None else legacy_status)
+        )
+        errcode = None if status_conflict else matrix_errcode(error)
 
-        if (
-            errcode == MATRIX_ERRCODE_FORBIDDEN
-            or parsed_status_code in (HTTP_STATUS_UNAUTHORIZED, HTTP_STATUS_FORBIDDEN)
-            or "forbidden" in status_text
-            or "forbidden" in message_text
+        # The hard HTTP status class wins: a 5xx is a server error even when
+        # the errcode or message text says forbidden.
+        if effective_status is not None and effective_status in HTTP_SERVER_ERROR_CODES:
+            error_category = "server"
+        elif errcode == MATRIX_ERRCODE_FORBIDDEN or effective_status in (
+            HTTP_STATUS_UNAUTHORIZED,
+            HTTP_STATUS_FORBIDDEN,
         ):
             error_category = "credentials"
-        elif parsed_status_code in HTTP_SERVER_ERROR_CODES:
-            error_category = "server"
         else:
             error_category = "other"
             error_detail = raw_message or str(
@@ -573,6 +587,32 @@ def _handle_matrix_error(
             )
 
     return True
+
+
+def _is_confirmed_server_logout(response: object) -> bool:
+    """
+    Decide whether a server logout response proves the session ended.
+
+    Confirmation requires typed evidence without conflicting statuses: a
+    ``LogoutResponse`` whose HTTP status is an integer 2xx, or a
+    ``LogoutError`` reporting HTTP 401 with ``M_UNKNOWN_TOKEN``, no
+    ``soft_logout`` recovery flag, and agreeing explicit and transport
+    statuses. Missing, non-integer, or conflicting status evidence never
+    confirms, and untyped objects never confirm regardless of their
+    attributes.
+    """
+    if http_status_conflict(response):
+        return False
+    status = http_status(response)
+    if isinstance(response, LogoutResponse):
+        return status is not None and 200 <= status < 300
+    if isinstance(response, LogoutError):
+        return (
+            status == HTTP_STATUS_UNAUTHORIZED
+            and matrix_errcode(response) == "M_UNKNOWN_TOKEN"
+            and not getattr(response, "soft_logout", False)
+        )
+    return False
 
 
 async def logout_matrix_bot(
@@ -692,7 +732,7 @@ async def _logout_matrix_bot(
         finally:
             if temp_client is not None:
                 try:
-                    await temp_client.close()
+                    await close_matrix_client(temp_client, _get_logger())
                 except Exception:
                     # Ignore close failures but keep a trace for diagnostics.
                     _get_logger().debug(
@@ -779,7 +819,7 @@ async def _logout_matrix_bot(
             finally:
                 if temp_client is not None:
                     try:
-                        await temp_client.close()
+                        await close_matrix_client(temp_client, _get_logger())
                     except (OSError, asyncio.TimeoutError):
                         # Avoid masking the original error; log for diagnostics only.
                         _get_logger().debug(
@@ -817,24 +857,24 @@ async def _logout_matrix_bot(
                 )
                 return False
             else:
-                if isinstance(logout_response, (LogoutError, NioLogoutError)):
-                    # The SDK reports the Matrix error name in errcode or, for
-                    # responses without a JSON body, in status_code (a string).
-                    error_codes = {
-                        getattr(logout_response, "errcode", None),
-                        getattr(logout_response, "status_code", None),
-                    }
-                    if "M_UNKNOWN_TOKEN" not in error_codes:
+                if _is_confirmed_server_logout(logout_response):
+                    if isinstance(logout_response, (LogoutError, NioLogoutError)):
+                        # A corroborated 401 M_UNKNOWN_TOKEN without the
+                        # soft-logout recovery flag means the session is
+                        # already invalid on the server.
                         print(
-                            "Server logout failed; credentials and encryption keys retained."
+                            "The saved Matrix session is invalid; removing local credentials."
                         )
-                        return False
+                    else:
+                        _get_logger().info(
+                            "Successfully logged out from Matrix server."
+                        )
+                        print("✅ Successfully logged out from Matrix server.")
+                elif isinstance(logout_response, (LogoutError, NioLogoutError)):
                     print(
-                        "The saved Matrix session is invalid; removing local credentials."
+                        "Server logout failed; credentials and encryption keys retained."
                     )
-                elif hasattr(logout_response, "transport_response"):
-                    _get_logger().info("Successfully logged out from Matrix server.")
-                    print("✅ Successfully logged out from Matrix server.")
+                    return False
                 else:
                     _get_logger().warning(
                         "Logout response unclear; credentials retained."
@@ -850,7 +890,7 @@ async def _logout_matrix_bot(
         finally:
             if main_client is not None:
                 try:
-                    await main_client.close()
+                    await close_matrix_client(main_client, _get_logger())
                 except (OSError, asyncio.TimeoutError):
                     _get_logger().debug(
                         "Ignoring error while closing main Matrix client",

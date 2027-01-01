@@ -21,7 +21,7 @@ async def test_unmapped_admin_room_captures_get_through_plugin_and_real_dispatch
 ):
     from unittest.mock import AsyncMock
 
-    from nio import RoomGetStateResponse
+    from nio import RoomGetStateEventError, RoomGetStateResponse
 
     pytest.importorskip("meshtastic.commands")
     from meshtastic.protobuf import admin_pb2, mesh_pb2
@@ -34,8 +34,17 @@ async def test_unmapped_admin_room_captures_get_through_plugin_and_real_dispatch
     plugin = Plugin()
     plugin.config = {"active": True, "admin_room": "!admin:matrix.org", "timeout": 3}
     plugin.send_matrix_reaction = AsyncMock()
+    # Plaintext proof evidence for confirmed_room_encryption: a cached room
+    # marked unencrypted plus the typed 404 for the absent m.room.encryption
+    # state event, carrying room_id, M_NOT_FOUND, and a 404 transport status.
+    encryption_state_404 = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Room not found"},
+        "!admin:matrix.org",
+    )
+    encryption_state_404.transport_response = SimpleNamespace(status=404)
     matrix_client = SimpleNamespace(
         room_send=AsyncMock(),
+        rooms={"!admin:matrix.org": SimpleNamespace(encrypted=False)},
         room_get_state=AsyncMock(
             return_value=RoomGetStateResponse(
                 events=[
@@ -48,6 +57,7 @@ async def test_unmapped_admin_room_captures_get_through_plugin_and_real_dispatch
                 room_id="!admin:matrix.org",
             )
         ),
+        room_get_state_event=AsyncMock(return_value=encryption_state_404),
     )
     room = SimpleNamespace(
         room_id="!admin:matrix.org",

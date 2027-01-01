@@ -34,6 +34,8 @@ from mmrelay.matrix.auth_input import (
     normalize_homeserver,
     normalize_username,
 )
+from mmrelay.matrix.client_lifecycle import close_matrix_client
+from mmrelay.matrix.response import http_status, http_status_conflict, matrix_errcode
 from mmrelay.paths import E2EENotSupportedError
 
 NIO_COMM_EXCEPTIONS = facade.NIO_COMM_EXCEPTIONS
@@ -140,7 +142,7 @@ async def _perform_initial_sync(
                 sync_response = await asyncio.wait_for(
                     client.sync(
                         timeout=facade.MATRIX_EARLY_SYNC_TIMEOUT,
-                        full_state=False,
+                        full_state=True,
                         sync_filter=invite_safe_filter,
                     ),
                     timeout=facade.MATRIX_SYNC_OPERATION_TIMEOUT,
@@ -217,7 +219,7 @@ async def _perform_initial_sync(
                             return await asyncio.wait_for(
                                 client.sync(
                                     timeout=facade.MATRIX_EARLY_SYNC_TIMEOUT,
-                                    full_state=False,
+                                    full_state=True,
                                     sync_filter=invite_safe_filter,
                                 ),
                                 timeout=facade.MATRIX_SYNC_OPERATION_TIMEOUT,
@@ -663,7 +665,7 @@ async def login_matrix_bot(
                 f"Server discovery error: {e}, using original URL: {homeserver}"
             )
         finally:
-            await temp_client.close()
+            await close_matrix_client(temp_client, facade.logger)
 
         if not username:
             username = facade.input(
@@ -924,7 +926,7 @@ async def login_matrix_bot(
             facade.logger.error(
                 "This may indicate network connectivity issues or a slow Matrix server"
             )
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
         except TypeError as e:
             if "'>=' not supported between instances of 'str' and 'int'" in str(e):
@@ -946,7 +948,7 @@ async def login_matrix_bot(
                 )
             else:
                 facade.logger.exception("Type error during login")
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
         except Exception as e:
             error_type = type(e).__name__
@@ -990,7 +992,7 @@ async def login_matrix_bot(
             else:
                 facade.logger.error("Unexpected error during login.")
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
 
         access_token = getattr(response, "access_token", None)
@@ -1049,7 +1051,7 @@ async def login_matrix_bot(
             )
             if not credentials_path:
                 facade.logger.error("Could not resolve credentials save path")
-                await client.close()
+                await close_matrix_client(client, facade.logger)
                 return False
             await asyncio.to_thread(
                 facade.save_credentials, credentials, credentials_path=credentials_path
@@ -1066,7 +1068,7 @@ async def login_matrix_bot(
                     )
                 except asyncio.CancelledError:
                     try:
-                        await client.close()
+                        await close_matrix_client(client, facade.logger)
                     except Exception as exc:  # noqa: BLE001 - cleanup boundary
                         facade.logger.debug(
                             "Failed to close Matrix client after cancellation: %s",
@@ -1079,7 +1081,7 @@ async def login_matrix_bot(
                 facade.logger.info("Logging out other sessions...")
                 facade.logger.warning("Logout others not yet implemented")
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return True
         else:
             status_code = getattr(response, "status_code", None)
@@ -1087,19 +1089,41 @@ async def login_matrix_bot(
             if status_code is not None and error_message is not None:
                 facade.logger.error(f"Login failed: {type(response).__name__}")
                 facade.logger.error(f"Error message: {error_message}")
-                facade.logger.error(f"HTTP status code: {status_code}")
 
-                numeric_status: int | None = None
+                hard_status = http_status(response)
+                status_conflict = http_status_conflict(response)
+                legacy_status: int | None = None
                 try:
-                    numeric_status = int(status_code)
+                    legacy_status = int(status_code)
                 except (TypeError, ValueError):
-                    numeric_status = None
-                status_text = str(status_code).strip().upper()
+                    legacy_status = None
+                if status_conflict:
+                    effective_status: int | None = None
+                elif hard_status is not None:
+                    effective_status = hard_status
+                else:
+                    effective_status = legacy_status
+                errcode = None if status_conflict else matrix_errcode(response)
 
-                if (
-                    numeric_status == 401
-                    or status_text == "M_FORBIDDEN"
-                    or "M_FORBIDDEN" in str(error_message).upper()
+                if hard_status is not None:
+                    facade.logger.error(f"HTTP status: {hard_status}")
+                elif not status_conflict and legacy_status is not None:
+                    facade.logger.error(f"HTTP status: {legacy_status}")
+                if errcode is not None:
+                    facade.logger.error(f"Matrix error code: {errcode}")
+
+                if effective_status is not None and effective_status >= 500:
+                    facade.logger.error(
+                        "Matrix server error - the server is experiencing issues."
+                    )
+                    facade.logger.error(
+                        "Try again later or contact your server administrator."
+                    )
+                elif effective_status == 401 or (
+                    # Forbidden errcode wording only where no hard status
+                    # contradicts it: no status evidence, or 403.
+                    errcode == "M_FORBIDDEN"
+                    and effective_status in (None, 403)
                 ):
                     facade.logger.error(
                         "Authentication failed - invalid username or password."
@@ -1119,21 +1143,14 @@ async def login_matrix_bot(
                         facade.logger.error(
                             "5. If needed, retry with a full Matrix ID (e.g., @user:example.com)."
                         )
-                elif numeric_status == 404:
+                elif effective_status == 404:
                     facade.logger.error("User not found or homeserver not found.")
                     facade.logger.error(
                         f"Check that the homeserver URL is correct: {homeserver}"
                     )
-                elif numeric_status == 429:
+                elif effective_status == 429:
                     facade.logger.error("Rate limited - too many login attempts.")
                     facade.logger.error("Wait a few minutes before trying again.")
-                elif numeric_status is not None and numeric_status >= 500:
-                    facade.logger.error(
-                        "Matrix server error - the server is experiencing issues."
-                    )
-                    facade.logger.error(
-                        "Try again later or contact your server administrator."
-                    )
                 else:
                     facade.logger.error("Login failed for unknown reason.")
                     facade.logger.error(
@@ -1147,21 +1164,19 @@ async def login_matrix_bot(
                     "This may indicate a matrix-nio library issue or server problem."
                 )
 
-            await client.close()
+            await close_matrix_client(client, facade.logger)
             return False
 
     except LoginInputError as exc:
         print(f"Authentication failed: {exc}")
         if client is not None:
-            await client.close()
+            await close_matrix_client(client, facade.logger)
         return False
     except facade.LOGIN_EXCEPTIONS:
         facade.logger.exception("Error during login")
         try:
             if client is not None:
-                maybe_coro = client.close()
-                if asyncio.iscoroutine(maybe_coro):
-                    await maybe_coro
+                await close_matrix_client(client, facade.logger)
         except (OSError, RuntimeError, ConnectionError) as cleanup_e:
             facade.logger.debug(f"Ignoring error during client cleanup: {cleanup_e}")
         return False

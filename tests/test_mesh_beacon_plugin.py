@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import re
 import sys
 import threading
 import time
@@ -11,6 +12,7 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from nio import RoomSendError, RoomSendResponse
 
 from mmrelay.matrix_utils import ImageUploadError
 from mmrelay.plugins.mesh_beacon_plugin import (
@@ -195,6 +197,20 @@ def _plugin(**config: Any) -> Plugin:
     return plugin
 
 
+def _confirmed_response(room_id: str = "!mesh:example") -> Any:
+    """A typed, confirmed room-send response as the SDK returns on 2xx."""
+    response = RoomSendResponse("$beacon-confirmed", room_id)
+    response.transport_response = SimpleNamespace(status=200)
+    return response
+
+
+def _unconfirmed_response(room_id: str = "!mesh:example", status: int = 503) -> Any:
+    """A success-shaped response whose hard HTTP status does not confirm delivery."""
+    response = RoomSendResponse("$beacon-unconfirmed", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
 def _packet(
     beacon: _FakeBeacon, *, sender: int = 123, channel: int = 0
 ) -> dict[str, Any]:
@@ -231,7 +247,7 @@ def _matrix_client(*, encrypted: bool = False) -> Any:
     return SimpleNamespace(
         rooms={"!room:example": SimpleNamespace(encrypted=encrypted)},
         upload=AsyncMock(),
-        room_send=AsyncMock(return_value=object()),
+        room_send=AsyncMock(return_value=_confirmed_response("!room:example")),
     )
 
 
@@ -402,7 +418,7 @@ async def test_new_invitation_is_saved_and_announced_without_psk(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -435,7 +451,7 @@ async def test_periodic_repeat_refreshes_history_without_reannouncing(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -458,7 +474,7 @@ async def test_changed_invitation_is_announced_again(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -483,7 +499,13 @@ async def test_failed_room_delivery_remains_retryable(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(side_effect=[object(), None, object()])
+    plugin.send_matrix_message = AsyncMock(
+        side_effect=[
+            _confirmed_response("!one:example"),
+            None,
+            _confirmed_response("!two:example"),
+        ]
+    )
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [
@@ -507,11 +529,647 @@ async def test_failed_room_delivery_remains_retryable(
 
 
 @pytest.mark.asyncio
+async def test_unconfirmed_announcement_is_not_recorded_and_is_retried(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A success-shaped non-2xx send records nothing and is attempted again.
+
+    Only an accepted event id proves the announcement was delivered: an
+    unconfirmed send stays retryable, so a later beacon from the node
+    announces again instead of being skipped as already announced.
+    """
+    plugin = _plugin()
+    phantom = RoomSendResponse("$phantom-announcement", "!mesh:example")
+    phantom.transport_response = SimpleNamespace(status=503)
+    plugin.send_matrix_message = AsyncMock(return_value=phantom)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    record = plugin._received_beacons[0]
+    assert record.announced_rooms == []
+    failure_warnings = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if call.args
+        and "Failed to announce Mesh Beacon in Matrix room" in str(call.args[0])
+    ]
+    assert len(failure_warnings) == 1
+    # The unconfirmed announcement must not persist history: one persist for
+    # the stored beacon, none for the announcement.
+    assert plugin.set_node_data.call_count == 1
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert plugin.send_matrix_message.await_count == 2
+    assert record.announced_rooms == []
+    assert plugin.set_node_data.call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_unconfirmed_retries_reuse_scoped_tx_id_per_room(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    calls: list[tuple[str, str]] = []
+    responses = [
+        _unconfirmed_response("!one:example"),
+        _unconfirmed_response("!two:example"),
+        _confirmed_response("!one:example"),
+        _confirmed_response("!two:example"),
+    ]
+
+    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
+        calls.append((room_id, kwargs["transaction_id"]))
+        return responses.pop(0)
+
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [
+            {"id": "!one:example", "meshtastic_channel": 0},
+            {"id": "!two:example", "meshtastic_channel": 0},
+        ],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert [room for room, _ in calls] == [
+        "!one:example",
+        "!two:example",
+        "!one:example",
+        "!two:example",
+    ]
+    first_one, first_two, second_one, second_two = [tx for _, tx in calls]
+    assert first_one == second_one
+    assert first_two == second_two
+    assert first_one != first_two
+    for tx_id in (first_one, first_two):
+        assert re.fullmatch(r"mmrelay-beacon-[0-9a-f]{32}", tx_id)
+    record = plugin._received_beacons[0]
+    assert record.announced_rooms == ["!one:example", "!two:example"]
+    assert record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_announce_repeats_uses_distinct_tx_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin(announce_repeats=True)
+    tx_ids: list[str] = []
+
+    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
+        tx_ids.append(kwargs["transaction_id"])
+        return _confirmed_response(room_id)
+
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [
+            {"id": "!one:example", "meshtastic_channel": 0},
+            {"id": "!two:example", "meshtastic_channel": 0},
+        ],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert len(tx_ids) == 4
+    assert len(set(tx_ids)) == 4
+    assert all(re.fullmatch(r"mmrelay-beacon-[0-9a-f]{32}", tx) for tx in tx_ids)
+    record = plugin._received_beacons[0]
+    assert record.announced_rooms == ["!one:example", "!two:example"]
+    assert record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_changed_offer_and_new_sender_get_new_tx_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    calls: list[tuple[str, str, str]] = []
+
+    async def send(room_id: str, body: str, **kwargs: Any) -> Any:
+        calls.append((room_id, body, kwargs["transaction_id"]))
+        return _unconfirmed_response(room_id)
+
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    await plugin.handle_meshtastic_message(
+        _packet(_FakeBeacon(message="one")), None, "Alice", None
+    )
+    await plugin.handle_meshtastic_message(
+        _packet(_FakeBeacon(message="two")), None, "Alice", None
+    )
+    await plugin.handle_meshtastic_message(
+        _packet(_FakeBeacon(message="two"), sender=456), None, "Bob", None
+    )
+
+    assert len(calls) == 3
+    tx_ids = [transaction_id for _room, _body, transaction_id in calls]
+    assert len(set(tx_ids)) == 3
+    assert all(room == "!mesh:example" for room, _body, _tx in calls)
+    # Each new transaction id pairs with the announcement it belongs to:
+    # the changed offer and the new sender each get their own body.
+    assert "from **Alice**" in calls[0][1] and "> one" in calls[0][1]
+    assert "from **Alice**" in calls[1][1] and "> two" in calls[1][1]
+    assert "from **Bob**" in calls[2][1] and "> two" in calls[2][1]
+    new_record, old_record = plugin._received_beacons
+    assert old_record.pending_announcements == {"!mesh:example": tx_ids[1]}
+    assert new_record.pending_announcements == {"!mesh:example": tx_ids[2]}
+
+
+@pytest.mark.asyncio
+async def test_pending_tx_id_survives_reload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+    record = plugin._received_beacons[0]
+    tx_id = record.pending_announcements["!mesh:example"]
+    stored = plugin.set_node_data.call_args_list[-1].args[1]
+
+    reloaded = _plugin()
+    reloaded.get_node_data = MagicMock(return_value=stored)
+    reloaded.send_matrix_message = AsyncMock(return_value=_confirmed_response())
+    reloaded._load_history()
+
+    await reloaded.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert reloaded.send_matrix_message.await_args.kwargs["transaction_id"] == tx_id
+    reloaded_record = reloaded._received_beacons[0]
+    assert reloaded_record.announced_rooms == ["!mesh:example"]
+    assert reloaded_record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_send_exception_reuses_pending_tx_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    tx_ids: list[str] = []
+
+    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
+        tx_ids.append(kwargs["transaction_id"])
+        if len(tx_ids) == 1:
+            raise RuntimeError("send failed")
+        return _confirmed_response(room_id)
+
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert len(tx_ids) == 2
+    assert tx_ids[0] == tx_ids[1]
+    plugin.logger.exception.assert_called_once()
+    record = plugin._received_beacons[0]
+    assert record.announced_rooms == ["!mesh:example"]
+    assert record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_pending_tx_id_is_persisted_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, Any]] = []
+    plugin = _plugin()
+
+    def save(
+        _key: str, snapshot: list[dict[str, Any]], *, raise_on_error: bool
+    ) -> None:
+        events.append(("save", snapshot))
+
+    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
+        events.append(("send", kwargs["transaction_id"]))
+        return _confirmed_response(room_id)
+
+    plugin.set_node_data = save
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    await plugin.handle_meshtastic_message(_packet(_FakeBeacon()), None, "Alice", None)
+
+    assert events[0][0] == "save"
+    pending = events[0][1][0]["pending_announcements"]
+    assert list(pending) == ["!mesh:example"]
+    assert events[1] == ("send", pending["!mesh:example"])
+
+
+@pytest.mark.asyncio
+async def test_announcement_skipped_when_history_save_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    plugin._persist_history = AsyncMock(return_value=False)
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    assert (
+        await plugin.handle_meshtastic_message(
+            _packet(_FakeBeacon()), None, "Alice", None
+        )
+        is True
+    )
+
+    plugin.send_matrix_message.assert_not_awaited()
+    assert plugin.logger.warning.call_count == 1
+    assert "saved state could not be updated" in str(
+        plugin.logger.warning.call_args.args[0]
+    )
+
+
+@pytest.mark.asyncio
+async def test_stale_in_flight_offer_replacement_does_not_corrupt_new_offer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+
+    async def send(room_id: str, _body: str, **kwargs: Any) -> Any:
+        plugin._store_received_beacon(
+            sender="Alice",
+            sender_key="123",
+            beacon=_FakeBeacon(message="new"),
+            source_channel=0,
+            rssi=None,
+            snr=None,
+        )
+        return _confirmed_response(room_id)
+
+    plugin.send_matrix_message = AsyncMock(side_effect=send)
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    await plugin.handle_meshtastic_message(
+        _packet(_FakeBeacon(message="old")), None, "Alice", None
+    )
+
+    record = plugin._received_beacons[0]
+    assert record.beacon().message == "new"
+    assert record.announced_rooms == []
+    assert record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_pending_rooms_are_pruned_when_mapping_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!one:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    packet = _packet(_FakeBeacon())
+
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+    record = plugin._received_beacons[0]
+    old_tx = record.pending_announcements["!one:example"]
+
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!two:example", "meshtastic_channel": 0}],
+    )
+    plugin.send_matrix_message = AsyncMock(
+        return_value=_unconfirmed_response("!two:example")
+    )
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert list(record.pending_announcements) == ["!two:example"]
+    assert record.pending_announcements["!two:example"] != old_tx
+
+    monkeypatch.setattr("mmrelay.matrix_utils.matrix_rooms", [])
+    await plugin.handle_meshtastic_message(packet, None, "Alice", None)
+
+    assert record.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_channel_flip_keeps_the_pending_announcement_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A transport-channel flip must not retire still-mapped pending ids.
+
+    The record identity ignores the transport channel, so one beacon
+    arriving on another channel changes the record's source channel. The
+    pending id survives rooms that stay mapped, and the mapped channel
+    reuses it instead of minting a fresh id the homeserver would not
+    deduplicate.
+    """
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    beacon = _FakeBeacon()
+
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=0), None, "Alice", None
+    )
+    record = plugin._received_beacons[0]
+    first_tx = record.pending_announcements["!mesh:example"]
+
+    # The same beacon arrives flipped onto an unmapped transport channel.
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=1), None, "Alice", None
+    )
+    assert record.source_channel == 1
+    assert record.pending_announcements == {"!mesh:example": first_tx}
+
+    # Back on the mapped channel, the same id is reused, not reminted: the
+    # unconfirmed announcement retries the id the homeserver already saw.
+    await plugin.handle_meshtastic_message(
+        _packet(beacon, channel=0), None, "Alice", None
+    )
+    assert plugin.send_matrix_message.await_count == 2
+    assert all(
+        call.kwargs["transaction_id"] == first_tx
+        for call in plugin.send_matrix_message.call_args_list
+    )
+
+
+@pytest.mark.asyncio
+async def test_tx_id_is_opaque_and_logs_omit_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+    beacon = _FakeBeacon(message="private message", psk=b"top-secret-psk")
+
+    # Pin the random token source so the sender-key substring check cannot
+    # fail by accident: secrets.token_hex(16) can legitimately produce
+    # "123", and the assertion must stay deterministic.
+    monkeypatch.setattr(
+        "mmrelay.plugins.mesh_beacon_plugin.secrets.token_hex",
+        lambda _n: "9c8b7a6d5e4f0a1b2c3d4e5f6a7b8c9d",
+    )
+
+    await plugin.handle_meshtastic_message(_packet(beacon), None, "Alice", None)
+
+    tx_id = plugin._received_beacons[0].pending_announcements["!mesh:example"]
+    assert re.fullmatch(r"mmrelay-beacon-[0-9a-f]{32}", tx_id)
+    for forbidden in (
+        "top-secret-psk",
+        "private message",
+        "123",
+        "LongFast",
+        "!mesh:example",
+    ):
+        assert forbidden not in tx_id
+    logged = " ".join(str(call) for call in plugin.logger.warning.call_args_list)
+    assert tx_id not in logged
+    assert "top-secret-psk" not in logged
+    assert "private message" not in logged
+
+
+@pytest.mark.asyncio
+async def test_dispatch_sends_only_the_id_this_callback_saved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interleaved failed save never makes an earlier callback send an unsaved id.
+
+    Packet A saves tx1 and begins dispatching. Before its dispatch loop
+    runs, packet B and a second packet A replace the pending id twice, and
+    both of their saves fail, so neither id becomes durable. The first
+    callback must skip the room instead of sending an unsaved id, and a
+    later packet must reuse the still-pending id once a save succeeds.
+    """
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(return_value=_unconfirmed_response())
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    save_calls: list[int] = []
+
+    def scripted_set_node_data(
+        _key: str, _value: Any, raise_on_error: bool = True
+    ) -> bool:
+        save_calls.append(1)
+        if len(save_calls) == 1:
+            return True
+        raise RuntimeError("save failed on purpose")
+
+    plugin.set_node_data = scripted_set_node_data
+
+    # The suite's autouse mock runs to_thread inline, so the callback has no
+    # await between its save and its dispatch loop. One yielding wrapper
+    # around the save re-opens the scheduler window: the interleaved
+    # packets run to completion while the first callback sits between its
+    # successful save and its dispatch.
+    original_persist = plugin._persist_history
+
+    async def persist_then_yield() -> bool:
+        saved = await original_persist()
+        # Two yields: the first parks this callback behind the scheduler
+        # pass that runs the interleaved packets, the second behind their
+        # own resumptions, so dispatch sees the replaced pending ids.
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        return saved
+
+    plugin._persist_history = persist_then_yield
+
+    beacon_a = _FakeBeacon(message="offer A", psk=b"psk-a")
+    beacon_b = _FakeBeacon(message="offer B", psk=b"psk-b")
+
+    first = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    )
+    # One scheduler pass: the first callback stores packet A, saves its id,
+    # and parks on the wrapper's yield before dispatching.
+    await asyncio.sleep(0)
+    record = plugin._received_beacons[0]
+    saved_tx = record.pending_announcements["!mesh:example"]
+    assert re.fullmatch(r"mmrelay-beacon-[0-9a-f]{32}", saved_tx)
+
+    # Now the interleaved packets replace the pending id twice while the
+    # first callback is still parked between save and dispatch.
+    second = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_b), None, "Alice", None)
+    )
+    third = asyncio.create_task(
+        plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    )
+    await asyncio.wait_for(asyncio.gather(first, second, third), timeout=5)
+
+    unsaved_tx = record.pending_announcements["!mesh:example"]
+    assert unsaved_tx != saved_tx
+    # The first callback dispatched nothing: the latest pending id is the
+    # later callback's, and that id never survived a save.
+    assert plugin.send_matrix_message.await_count == 0
+    # Both interleaved callbacks reported their failed saves.
+    skipped = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if "saved state could not be updated" in str(call)
+    ]
+    assert len(skipped) == 2
+
+    # A later packet with a successful save dispatches the still-pending id.
+    plugin.set_node_data = MagicMock(return_value=True)
+    await plugin.handle_meshtastic_message(_packet(beacon_a), None, "Alice", None)
+    assert plugin.send_matrix_message.await_count == 1
+    assert plugin.send_matrix_message.call_args.kwargs["transaction_id"] == unsaved_tx
+
+
+def test_dismissal_and_clear_drop_pending_announcements() -> None:
+    record = _record()
+    record.pending_announcements = {
+        "!one:example": "tx-one",
+        "!two:example": "tx-two",
+    }
+    plugin = _plugin()
+
+    plugin._dismiss_record(record, "!one:example")
+
+    assert record.pending_announcements == {"!two:example": "tx-two"}
+    assert plugin._clear_visible_records([record], "!two:example") == 1
+    assert record.pending_announcements == {}
+
+
+def test_pending_announcement_loader_sanitizes_legacy_and_malformed_data() -> None:
+    plugin = _plugin()
+    legacy = _record().to_dict()
+    legacy.pop("pending_announcements")
+    plugin.get_node_data = MagicMock(return_value=[legacy])
+
+    plugin._load_history()
+
+    assert plugin._received_beacons[0].pending_announcements == {}
+
+    stored = _record().to_dict()
+    stored["pending_announcements"] = {
+        "!room:example": "tx-ok",
+        "": "empty-room",
+        "!bad:example": "",
+        "!nonstr:example": 5,
+    }
+    record = _BeaconRecord.from_dict(stored)
+    assert record is not None
+    assert record.pending_announcements == {"!room:example": "tx-ok"}
+
+    for bad in ("not-a-mapping", ["!room:example"], {"!room:example": 5}):
+        stored = _record().to_dict()
+        stored["pending_announcements"] = bad
+        loaded = _BeaconRecord.from_dict(stored)
+        assert loaded is not None
+        assert loaded.pending_announcements == {}
+
+
+@pytest.mark.asyncio
+async def test_room_send_error_is_never_recorded_as_announced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A typed RoomSendError fails the announcement without recording it."""
+    plugin = _plugin()
+    plugin.send_matrix_message = AsyncMock(
+        return_value=RoomSendError(message="send rejected", status_code="M_UNKNOWN")
+    )
+    monkeypatch.setattr(
+        "mmrelay.matrix_utils.matrix_rooms",
+        [{"id": "!mesh:example", "meshtastic_channel": 0}],
+    )
+    monkeypatch.setattr(
+        "mmrelay.meshtastic_utils.meshtastic_client", _Interface(flags=1)
+    )
+
+    assert await plugin.handle_meshtastic_message(
+        _packet(_FakeBeacon()), None, "Alice", None
+    )
+
+    assert plugin._received_beacons[0].announced_rooms == []
+    failure_warnings = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if call.args
+        and "Failed to announce Mesh Beacon in Matrix room" in str(call.args[0])
+    ]
+    assert len(failure_warnings) == 1
+
+
+@pytest.mark.asyncio
 async def test_announce_repeats_posts_every_packet(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin(announce_repeats=True)
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -532,7 +1190,7 @@ async def test_room_dismissal_suppresses_unchanged_ambient_repeats(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin(announce_repeats=True)
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -556,7 +1214,7 @@ async def test_invalid_relay_channel_fails_closed_for_ambient_announcements(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin(relay_channel="not-a-channel")
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!zero:example", "meshtastic_channel": 0}],
@@ -575,7 +1233,9 @@ async def test_relay_channel_routes_ambient_announcements(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin(relay_channel=2)
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(
+        return_value=_confirmed_response("!two:example")
+    )
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [
@@ -766,7 +1426,7 @@ async def test_room_commands_use_scoped_records(
         _record(channel=0),
         _record(_FakeBeacon(name="Private"), channel=1),
     ]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", "list")
     )
@@ -791,7 +1451,7 @@ async def test_clear_dismisses_only_room_visible_records_for_moderator(
     first = _record(channel=0)
     second = _record(_FakeBeacon(name="Other"), channel=1)
     plugin._received_beacons = [first, second]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", "clear")
     )
@@ -819,7 +1479,7 @@ async def test_destructive_commands_require_room_moderation_permission(
     plugin = _plugin()
     record = _record(channel=0)
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", command)
     )
@@ -900,7 +1560,7 @@ async def test_qr_command_posts_caption_and_image(
     plugin = _plugin()
     record = _record()
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", f"qr {record.record_id}")
     )
@@ -936,7 +1596,7 @@ async def test_qr_unexpected_upload_failure_falls_back_to_url_command(
 ) -> None:
     plugin = _plugin()
     record = _record()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
     )
@@ -1115,7 +1775,7 @@ async def test_qr_label_config_gates_caption(
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
     )
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     captured: dict[str, object] = {}
 
     def fake_qr_image(url: str, label: str | None = None) -> object:
@@ -1147,7 +1807,7 @@ async def test_qr_label_config_rejects_non_bool(
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
     )
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     captured: dict[str, object] = {}
 
     def fake_qr_image(url: str, label: str | None = None) -> object:
@@ -1306,7 +1966,7 @@ async def test_announce_settings_are_validated(
     expected_sends: int,
 ) -> None:
     plugin = _plugin(**config)
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -1332,7 +1992,7 @@ async def test_announce_send_exception_does_not_block_other_rooms(
 ) -> None:
     plugin = _plugin()
     plugin.send_matrix_message = AsyncMock(
-        side_effect=[RuntimeError("send failed"), object()]
+        side_effect=[RuntimeError("send failed"), _confirmed_response("!two:example")]
     )
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
@@ -1359,7 +2019,7 @@ async def test_packet_without_channel_defaults_to_primary_channel(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         "mmrelay.matrix_utils.matrix_rooms",
         [{"id": "!mesh:example", "meshtastic_channel": 0}],
@@ -1415,7 +2075,7 @@ async def test_unknown_selectors_reply_with_guidance(
 ) -> None:
     plugin = _plugin()
     plugin._received_beacons = [_record(channel=0)]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", command)
     )
@@ -1439,7 +2099,7 @@ async def test_dismiss_dispatch_persists_room_tombstone(
     plugin = _plugin()
     record = _record(channel=0)
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", f"dismiss {record.record_id}")
     )
@@ -1466,7 +2126,7 @@ async def test_incomplete_and_unknown_commands_show_usage(
 ) -> None:
     plugin = _plugin()
     plugin._received_beacons = [_record(channel=0)]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", argument)
     )
@@ -1489,7 +2149,7 @@ async def test_bare_command_id_shows_detail(
     plugin = _plugin()
     record = _record(channel=0)
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", record.record_id)
     )
@@ -1512,7 +2172,7 @@ async def test_empty_list_reply_states_empty_inbox(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", "list")
     )
@@ -1702,7 +2362,7 @@ async def test_url_dispatch_replies_with_join_artifact(
     plugin = _plugin()
     record = _real_beacon_record(mesh_beacon_pb2)
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", f"url {record.record_id}")
     )
@@ -1730,7 +2390,7 @@ async def test_url_dispatch_reports_unencodable_invitations(
     plugin = _plugin()
     record = _record(_FakeBeacon(has_offer=False))
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", f"url {record.record_id}")
     )
@@ -1755,7 +2415,7 @@ async def test_qr_dispatch_renders_real_image(
     plugin = _plugin()
     record = _real_beacon_record(mesh_beacon_pb2)
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", f"qr {record.record_id}")
     )
@@ -1785,7 +2445,7 @@ async def test_qr_unencodable_invitation_falls_back_to_text(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     record = _record()
     monkeypatch.setattr(plugin, "_beacon_join_url", lambda _record: None)
 
@@ -1800,7 +2460,7 @@ async def test_qr_render_failure_falls_back_to_url_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     record = _record()
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
@@ -1823,7 +2483,7 @@ async def test_qr_upload_failure_falls_back_to_url_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     record = _record()
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
@@ -1852,7 +2512,7 @@ async def test_qr_missing_matrix_client_falls_back_to_url_command(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     plugin = _plugin()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     record = _record()
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _record: "https://meshtastic.org/e/#abc"
@@ -1883,7 +2543,7 @@ async def test_moderation_reports_database_failure_without_durable_success(
     plugin = _plugin()
     record = _record()
     plugin._received_beacons = [record]
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     plugin.get_matching_matrix_command_with_args = MagicMock(
         return_value=("beacons", command)
     )
@@ -1915,7 +2575,7 @@ async def test_qr_send_delegates_to_send_image(
 ) -> None:
     plugin = _plugin()
     record = _record()
-    plugin.send_matrix_message = AsyncMock(return_value=object())
+    plugin.send_matrix_message = AsyncMock(return_value=_confirmed_response())
     monkeypatch.setattr(
         plugin, "_beacon_join_url", lambda _: "https://meshtastic.org/e/#abc"
     )

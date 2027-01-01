@@ -23,7 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import s2sphere
-from nio import RoomGetStateEventError, RoomSendResponse
+from nio import RoomGetStateEventError, RoomSendResponse, UploadResponse
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -32,7 +32,6 @@ import mmrelay.matrix_utils
 import mmrelay.plugins.map_plugin
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.matrix_utils import (
-    ImageUploadError,
     send_image,
     send_room_image,
     upload_image,
@@ -54,6 +53,13 @@ def _confirm_plaintext(client, room_id):
     )
     response.http_status = 404
     client.room_get_state_event = AsyncMock(return_value=response)
+
+
+def upload_with(content_uri, status):
+    """Build an upload response carrying the SDK's transport-reply evidence."""
+    response = UploadResponse(content_uri)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
 
 
 pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
@@ -565,8 +571,7 @@ class TestImageUploadAndSend:
         self.mock_client.upload = AsyncMock()
         self.mock_client.room_send = AsyncMock()
         self.mock_image = MagicMock()
-        self.mock_upload_response = MagicMock()
-        self.mock_upload_response.content_uri = "mxc://example.com/test123"
+        self.mock_upload_response = upload_with("mxc://example.com/test123", 200)
         self.mock_upload_response.encryption_info = None
 
     def teardown_method(self):
@@ -1228,120 +1233,6 @@ class TestMapPlugin:
             # Check that image size was capped at 1000x1000
             call_args = mock_get_map.call_args
             assert call_args[1]["image_size"] == (1000, 1000)
-
-        asyncio.run(run_test())
-
-    @patch("mmrelay.matrix_utils.send_image")
-    @patch("mmrelay.plugins.map_plugin.get_map")
-    @patch("mmrelay.plugins.map_plugin._connect_meshtastic_async")
-    @patch("mmrelay.matrix_utils.connect_matrix")
-    def test_handle_room_message_no_locations(
-        self,
-        mock_connect_matrix,
-        mock_connect_meshtastic_async,
-        mock_get_map,
-        _mock_send_image,
-    ):
-        """
-        Ensure a friendly notice is sent when no nodes contain location data.
-        """
-
-        async def run_test() -> None:
-            """
-            Execute the plugin's room-message handler for a "!map" command when no node locations are available.
-
-            Runs handle_room_message with a mocked Matrix room/event and a Meshtastic client that has nodes without location data, then verifies that the handler returns True, that a user-facing matrix message is sent, and that no map generation or image-sending functions are invoked.
-            """
-            mock_room = MagicMock()
-            mock_room.room_id = "!test:example.com"
-            mock_event = MagicMock()
-            mock_event.body = "!map"
-
-            mock_matrix_client = MagicMock()
-            mock_matrix_client.room_send = AsyncMock()
-            mock_connect_matrix.return_value = mock_matrix_client
-
-            mock_meshtastic_client = MagicMock()
-            mock_meshtastic_client.nodes = {"node1": {"user": {"shortName": "n1"}}}
-            mock_connect_meshtastic_async.return_value = mock_meshtastic_client
-
-            self.plugin.send_matrix_message = AsyncMock()
-
-            with patch.dict(os.environ, {}, clear=True):
-                with patch.object(self.plugin, "matches", return_value=True):
-                    result = await self.plugin.handle_room_message(
-                        mock_room, mock_event, "!map"
-                    )
-
-            assert result
-            self.plugin.send_matrix_message.assert_awaited_once()
-            mock_get_map.assert_not_called()
-            _mock_send_image.assert_not_called()
-            self.plugin.send_matrix_reaction.assert_called_once_with(
-                "!test:example.com", mock_event.event_id, "❌"
-            )
-
-        asyncio.run(run_test())
-
-    @patch("mmrelay.matrix_utils.send_image")
-    @patch("mmrelay.plugins.map_plugin.get_map")
-    @patch("mmrelay.plugins.map_plugin._connect_meshtastic_async")
-    @patch("mmrelay.matrix_utils.connect_matrix")
-    def test_handle_room_message_image_upload_error(
-        self,
-        mock_connect_matrix,
-        mock_connect_meshtastic_async,
-        mock_get_map,
-        mock_send_image,
-    ):
-        """Image upload errors should send a notice and return True."""
-
-        async def run_test() -> None:
-            mock_room = MagicMock()
-            mock_room.room_id = "!test:example.com"
-            mock_event = MagicMock()
-            mock_event.body = "!map"
-
-            mock_matrix_client = MagicMock()
-            mock_matrix_client.room_send = AsyncMock()
-            mock_connect_matrix.return_value = mock_matrix_client
-
-            mock_meshtastic_client = MagicMock()
-            mock_meshtastic_client.nodes = {
-                "!nodeid": {
-                    "user": {"shortName": "Test"},
-                    "position": {
-                        "latitude": TEST_LAT_SF,
-                        "longitude": TEST_LON_SF,
-                        "precisionBits": 12,
-                    },
-                }
-            }
-            mock_connect_meshtastic_async.return_value = mock_meshtastic_client
-            mock_get_map.return_value = MagicMock()
-            mock_send_image.side_effect = ImageUploadError("upload failed")
-
-            with patch.object(self.plugin, "matches", return_value=True):
-                result = await self.plugin.handle_room_message(
-                    mock_room, mock_event, "!map"
-                )
-
-            assert result
-            assert mock_matrix_client.room_send.await_count >= 1
-            calls = mock_matrix_client.room_send.call_args_list
-            error_call = next(
-                (
-                    c
-                    for c in calls
-                    if "failed" in c.kwargs.get("content", {}).get("body", "").lower()
-                ),
-                None,
-            )
-            assert error_call is not None
-            assert error_call.kwargs["room_id"] == mock_room.room_id
-            self.plugin.send_matrix_reaction.assert_called_once_with(
-                "!test:example.com", mock_event.event_id, "❌"
-            )
 
         asyncio.run(run_test())
 

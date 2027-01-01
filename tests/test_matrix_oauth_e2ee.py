@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -331,3 +331,135 @@ async def test_browser_retry_deadline_includes_http_and_challenge_body(
             sleep=server.sleep,
         )("POST", _UPLOAD, json.dumps(_KEYS))
     assert len(calls) == 2
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _fabricated_oauth_session() -> Any:
+    from mmrelay.matrix.oauth import OAuthSession
+
+    return OAuthSession(
+        homeserver="https://matrix.example.com",
+        user_id="@bot:example.com",
+        device_id="TEST-DEVICE",
+        issuer="https://issuer.example.com",
+        token_endpoint="https://issuer.example.com/token",
+        revocation_endpoint="https://issuer.example.com/revoke",
+        client_id="mmrelay-test-client",
+        access_token="test-access-token",
+        refresh_token="test-refresh-token",
+        expires_at=9.0e9,
+        refresh_at=8.0e9,
+        scope="openid",
+    )
+
+
+async def _run_self_sign_device(
+    tmp_path: Any,
+    cross_signing: AsyncMock,
+) -> tuple[Any, AsyncMock, _FakeStoreDatabase]:
+    from types import SimpleNamespace
+
+    from mmrelay.matrix.oauth_e2ee import self_sign_device
+    from mmrelay.matrix.oauth_store import OAuthStore
+
+    database = _FakeStoreDatabase()
+    client = AsyncMock()
+    client.restore_login = MagicMock()
+    client.store = SimpleNamespace(database=database)
+    client.homeserver = "https://matrix.example.com"
+
+    with (
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(True, str(tmp_path / "store"))),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            return_value=client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._maybe_upload_e2ee_keys",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "mmrelay.matrix_utils._ensure_own_device_cross_signed",
+            cross_signing,
+        ),
+        patch("mmrelay.matrix.oauth_e2ee.OAuthSessionManager", MagicMock()),
+    ):
+        session = _fabricated_oauth_session()
+        store = OAuthStore(tmp_path / "oauth-credentials.json")
+        result = await self_sign_device(session, store, {"matrix": {}})
+    return result, client, database
+
+
+@pytest.mark.asyncio
+async def test_oauth_self_signing_releases_crypto_store(tmp_path) -> None:
+    """Self-signing cleanup releases the crypto store after the provider close."""
+    cross_signing = AsyncMock(return_value="already_signed")
+    result, client, database = await _run_self_sign_device(tmp_path, cross_signing)
+
+    assert result == "already_signed"
+    assert database.closed
+    client.close.assert_awaited_once()
+    cross_signing.assert_awaited_once_with(
+        client, reset_cross_signing=False, oauth_authenticated=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_oauth_self_signing_cancellation_still_releases_store(tmp_path) -> None:
+    """Cancellation during self-signing propagates and still releases the store."""
+    from types import SimpleNamespace
+
+    from mmrelay.matrix.oauth_e2ee import self_sign_device
+    from mmrelay.matrix.oauth_store import OAuthStore
+
+    database = _FakeStoreDatabase()
+    client = AsyncMock()
+    client.restore_login = MagicMock()
+    client.store = SimpleNamespace(database=database)
+    client.homeserver = "https://matrix.example.com"
+    cross_signing = AsyncMock(side_effect=asyncio.CancelledError())
+
+    with (
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(True, str(tmp_path / "store"))),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            return_value=client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._maybe_upload_e2ee_keys",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "mmrelay.matrix_utils._ensure_own_device_cross_signed",
+            cross_signing,
+        ),
+        patch("mmrelay.matrix.oauth_e2ee.OAuthSessionManager", MagicMock()),
+    ):
+        session = _fabricated_oauth_session()
+        store = OAuthStore(tmp_path / "oauth-credentials.json")
+        with pytest.raises(asyncio.CancelledError):
+            await self_sign_device(session, store, {"matrix": {}})
+
+    assert database.closed
+    client.close.assert_awaited_once()
+    cross_signing.assert_awaited_once_with(
+        client, reset_cross_signing=False, oauth_authenticated=True
+    )

@@ -66,6 +66,7 @@ def test_main_basic_flow(
     expected_interval = 7.5
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     async def _sync_forever_once(*_args: Any, **_kwargs: Any) -> None:
@@ -158,6 +159,7 @@ def test_main_publishes_ready_after_sync_start_and_drain_completion(
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     async def _sync_forever_wait(*_args: Any, **_kwargs: Any) -> None:
@@ -273,6 +275,7 @@ def test_main_sync_failure_before_drain_does_not_publish_ready(
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     async def _sync_forever_fail_once(*_args: Any, **_kwargs: Any) -> None:
@@ -377,6 +380,7 @@ def test_main_none_startup_drain_event_is_safe_noop(
     shutdown_event = _OnePassEvent()
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     async def _sync_forever_once(*_args: Any, **_kwargs: Any) -> None:
@@ -494,6 +498,7 @@ def test_main_database_wipe_config(
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()  # This can be sync
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=_sync_forever_once)
     mock_connect_matrix.return_value = mock_matrix_client
@@ -567,6 +572,7 @@ def test_main_database_wipe_preferred_false_wins_over_legacy_true(
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=_sync_forever_once)
     mock_connect_matrix.return_value = mock_matrix_client

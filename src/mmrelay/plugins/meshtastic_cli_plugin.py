@@ -376,29 +376,49 @@ class Plugin(BasePlugin):
         event: RoomMessageText | RoomMessageNotice | ReactionEvent | RoomMessageEmote,
         result: CliCommandResult,
     ) -> None:
-        """React to the command and reply with the captured output."""
+        """React to the command and reply with the captured output.
+
+        The reaction records command exit status independently of reply
+        delivery. A refused, unconfirmed, or failed reply is logged without
+        command text, output, room, credentials, or raw exception details.
+        """
         emoji = "✅" if result.exit_code == 0 else "❌"
         await self.send_matrix_reaction(room.room_id, event.event_id, emoji)
 
         output = result.output.strip()
         header = f"{emoji} exit code {result.exit_code}"
         if not output:
-            await self.send_matrix_message(
+            body = header
+        else:
+            limit = self._max_output_chars()
+            if len(output) > limit:
+                output = output[:limit] + "\n… (truncated)"
+            # The remote radio controls this output. Do not pass it into the
+            # plugin's Markdown-to-HTML renderer as unsanitized formatted content.
+            body = f"{header}\n\n{output}"
+
+        try:
+            send_result = await self.send_matrix_message(
                 room.room_id,
-                header,
+                body,
                 formatted=False,
                 reply_to_event_id=event.event_id,
             )
+        except Exception:
+            self._log_output_reply_not_delivered(result.exit_code, "failed")
             return
-        limit = self._max_output_chars()
-        if len(output) > limit:
-            output = output[:limit] + "\n… (truncated)"
-        # The remote radio controls this output. Do not pass it into the
-        # plugin's Markdown-to-HTML renderer as unsanitized formatted content.
-        body = f"{header}\n\n{output}"
-        await self.send_matrix_message(
-            room.room_id,
-            body,
-            formatted=False,
-            reply_to_event_id=event.event_id,
+
+        from mmrelay.matrix.outbound import accepted_event_id
+
+        if send_result is None:
+            self._log_output_reply_not_delivered(result.exit_code, "refused")
+        elif accepted_event_id(send_result, room.room_id) is None:
+            self._log_output_reply_not_delivered(result.exit_code, "unconfirmed")
+
+    def _log_output_reply_not_delivered(self, exit_code: int, outcome: str) -> None:
+        """Log a sanitized output-reply delivery failure without sensitive data."""
+        self.logger.warning(
+            "Meshtastic CLI output reply %s; exit code %s; output not delivered",
+            outcome,
+            exit_code,
         )

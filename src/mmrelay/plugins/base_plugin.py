@@ -745,9 +745,16 @@ class BasePlugin(ABC):
         message: str,
         formatted: bool = True,
         reply_to_event_id: str | None = None,
+        transaction_id: str | None = None,
     ) -> RoomSendResponse | RoomSendError | None:
         """
         Send a message to a Matrix room, optionally converting Markdown to HTML.
+
+        Before sending, the room's encryption state is proven through the
+        shared outbound policy (active client, boolean cached state, a typed
+        server confirmation before trusting plaintext, and working E2EE for
+        an encrypted room). On a preflight refusal nothing is sent and no
+        response is fabricated.
 
         Parameters:
             room_id: Matrix room identifier.
@@ -755,16 +762,31 @@ class BasePlugin(ABC):
             formatted: If True, convert `message` from Markdown to HTML and include it as formatted content; otherwise send plain text only.
             reply_to_event_id: When provided, the outgoing event includes an ``m.relates_to``
                                relation so Matrix clients render it as a reply to that event.
+            transaction_id: Optional Matrix transaction id forwarded to the SDK as ``tx_id``. Callers retrying the same announcement may reuse one id so the homeserver can deduplicate it; when omitted the SDK generates a fresh id.
 
         Returns:
-            The Matrix client's `room_send` response (`RoomSendResponse` or `RoomSendError`), or `None` if the Matrix client could not be obtained.
+            The Matrix client's `room_send` response exactly as returned by the SDK whenever a send was attempted — including a `RoomSendError` or a success-shaped response over a non-2xx status, which callers must classify themselves (see `mmrelay.matrix.outbound.accepted_event_id`) before logging success, storing mappings, or replaying — or `None` if the Matrix client could not be obtained or if the room's encryption state could not be proven for a safe send (no message is sent on that refusal, so no response exists to return).
         """
+        from mmrelay.matrix.outbound import (
+            OutboundPolicyError,
+            confirmed_room_encryption,
+        )
         from mmrelay.matrix_utils import connect_matrix
 
         matrix_client = await connect_matrix()
 
         if matrix_client is None:
             self.logger.error("Failed to connect to Matrix client")
+            return None
+
+        try:
+            await confirmed_room_encryption(matrix_client, room_id)
+        except OutboundPolicyError as exc:
+            self.logger.error(
+                "Refusing to send message to room %s: %s",
+                room_id,
+                exc.reason,
+            )
             return None
 
         content: dict[str, Any] = {
@@ -776,12 +798,15 @@ class BasePlugin(ABC):
             content["formatted_body"] = markdown.markdown(message)
         if reply_to_event_id:
             content["m.relates_to"] = {"m.in_reply_to": {"event_id": reply_to_event_id}}
-        return await matrix_client.room_send(
-            room_id=room_id,
-            message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
-            content=content,
-            ignore_unverified_devices=True,
-        )
+        send_kwargs: dict[str, Any] = {
+            "room_id": room_id,
+            "message_type": MATRIX_EVENT_TYPE_ROOM_MESSAGE,
+            "content": content,
+            "ignore_unverified_devices": True,
+        }
+        if transaction_id is not None:
+            send_kwargs["tx_id"] = transaction_id
+        return await matrix_client.room_send(**send_kwargs)
 
     async def send_matrix_reaction(
         self, room_id: str, event_id: str, emoji: str

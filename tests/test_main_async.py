@@ -40,6 +40,7 @@ def test_main_async_initialization_sequence():
     # Mock the async components first
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=KeyboardInterrupt)
 
@@ -96,6 +97,7 @@ def test_main_async_with_multiple_rooms():
     # Mock the async components first
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=KeyboardInterrupt)
 
@@ -138,6 +140,7 @@ def test_main_signal_handler_sets_shutdown_flag():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     captured_handlers = []
@@ -225,6 +228,7 @@ def test_main_shutdown_signal_logging_is_idempotent():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     real_get_running_loop = asyncio.get_running_loop
@@ -300,6 +304,7 @@ def test_main_registers_sighup_handler():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     captured_signals = []
@@ -388,6 +393,7 @@ def test_main_windows_keyboard_interrupt_triggers_shutdown():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     mock_matrix_client.sync_forever = AsyncMock()
@@ -506,6 +512,7 @@ def test_main_shutdown_task_cancellation_coverage() -> None:
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
 
     async def blocking_check_connection() -> None:
@@ -684,6 +691,7 @@ def test_main_joins_declared_plugin_rooms_at_startup():
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=KeyboardInterrupt)
 
@@ -728,6 +736,7 @@ def test_main_does_not_join_mapped_room_twice_as_plugin_room() -> None:
     }
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     mock_matrix_client.sync_forever = AsyncMock(side_effect=KeyboardInterrupt)
     with (
@@ -769,6 +778,7 @@ def test_main_continues_after_optional_plugin_room_join_failure(
     }
     client = AsyncMock()
     client.add_event_callback = MagicMock()
+    client.add_response_callback = MagicMock()
 
     async def join_room(_client: Any, room_id: str) -> None:
         if room_id == "!unavailable:matrix.org":

@@ -129,10 +129,13 @@ class Plugin(BasePlugin):
             reply = MSG_AVAILABLE_COMMANDS_PREFIX + ", ".join(sorted(set(commands)))
 
         try:
-            await self.send_matrix_message(room.room_id, reply)
+            send_result = await self.send_matrix_message(room.room_id, reply)
         except Exception:
             self.logger.exception("Error handling help command")
             await self.send_matrix_reaction(room.room_id, event.event_id, "❌")
             return True
-        await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
+        from mmrelay.matrix.outbound import accepted_event_id
+
+        if accepted_event_id(send_result, room.room_id) is not None:
+            await self.send_matrix_reaction(room.room_id, event.event_id, "✅")
         return True

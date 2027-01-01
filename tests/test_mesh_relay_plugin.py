@@ -14,11 +14,17 @@ import base64
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from nio import RoomGetStateEventError
+
+import mmrelay.matrix_utils
 from mmrelay.constants.domain import MATRIX_EVENT_TYPE_ROOM_MESSAGE
 from mmrelay.constants.formats import (
     MATRIX_PACKET_KEY,
@@ -27,6 +33,68 @@ from mmrelay.constants.formats import (
 )
 from mmrelay.plugins.mesh_relay_plugin import Plugin
 from tests.constants import TEST_ROOM_ID_1
+
+pytestmark = pytest.mark.usefixtures("reset_matrix_utils_globals")
+
+
+def _confirm_plaintext(client, room_id):
+    """Register the client as active with a server-proven plaintext room."""
+    response = RoomGetStateEventError.from_dict(
+        {"errcode": "M_NOT_FOUND", "error": "Event not found"}, room_id
+    )
+    response.http_status = 404
+    client.rooms = {room_id: SimpleNamespace(encrypted=False)}
+    client.room_get_state_event = AsyncMock(return_value=response)
+    mmrelay.matrix_utils.matrix_client = client
+
+
+@patch("mmrelay.plugins.mesh_relay_plugin.config")
+@patch("mmrelay.matrix_utils.connect_matrix")
+async def test_mesh_relay_keeps_consumption_true_without_delivery_claim(
+    mock_connect, mock_config
+):
+    """An attempted but unconfirmed send stays consumed and claims no delivery."""
+    plugin = Plugin()
+    plugin.logger = MagicMock()
+    plugin.strip_raw = MagicMock(side_effect=lambda x: x)
+    mock_matrix_client = MagicMock()
+    mock_matrix_client.room_send = AsyncMock(
+        return_value=SimpleNamespace(event_id="$unconfirmed")
+    )
+    _confirm_plaintext(mock_matrix_client, TEST_ROOM_ID_1)
+    mock_connect.return_value = mock_matrix_client
+
+    mock_config.get.return_value = [{"meshtastic_channel": 0, "id": TEST_ROOM_ID_1}]
+
+    packet = {
+        "decoded": {"portnum": TEXT_MESSAGE_APP, "text": "test"},
+        "channel": 0,
+    }
+
+    result = await plugin.handle_meshtastic_message(
+        packet, "formatted_message", "longname", "meshnet_name"
+    )
+
+    # The send was attempted, so the packet stays consumed: returning False
+    # would let the built-in relay send it again as a duplicate plaintext
+    # message.
+    assert result is True
+    mock_matrix_client.room_send.assert_awaited_once()
+    # The unconfirmed send produces a diagnostic that claims no delivery.
+    unconfirmed_logs = [
+        call
+        for call in plugin.logger.warning.call_args_list
+        if call.args and "not confirmed" in str(call.args)
+    ]
+    assert unconfirmed_logs
+    delivered_logs = [
+        call
+        for call in (
+            plugin.logger.info.call_args_list + plugin.logger.debug.call_args_list
+        )
+        if call.args and ("Sent" in str(call.args) or "delivered" in str(call.args))
+    ]
+    assert not delivered_logs
 
 
 class TestMeshRelayPlugin(unittest.TestCase):
@@ -321,6 +389,7 @@ class TestMeshRelayPlugin(unittest.TestCase):
         # Use MagicMock instead of AsyncMock to prevent coroutine warnings
         mock_matrix_client = MagicMock()
         mock_matrix_client.room_send = AsyncMock()
+        _confirm_plaintext(mock_matrix_client, TEST_ROOM_ID_1)
         mock_connect.return_value = mock_matrix_client
 
         # Mock config with matching channel
@@ -352,12 +421,54 @@ class TestMeshRelayPlugin(unittest.TestCase):
             self.assertEqual(
                 call_args.kwargs["message_type"], MATRIX_EVENT_TYPE_ROOM_MESSAGE
             )
+            # The plugin's send site carries no per-device trust flag; it stays that way.
+            self.assertNotIn("ignore_unverified_devices", call_args.kwargs)
 
             content = call_args.kwargs["content"]
             self.assertEqual(content["msgtype"], "m.text")
             self.assertTrue(content["mmrelay_suppress"])
             self.assertIn(MATRIX_PACKET_KEY, content)
             self.assertEqual(content["body"], "Processed TEXT_MESSAGE_APP radio packet")
+
+        import asyncio
+
+        asyncio.run(run_test())
+
+    @patch("mmrelay.plugins.mesh_relay_plugin.config")
+    @patch("mmrelay.matrix_utils.connect_matrix")
+    def test_handle_meshtastic_message_refusal_stays_consumed_without_send(
+        self, mock_connect, mock_config
+    ):
+        """
+        An encryption-policy refusal sends nothing yet keeps the packet consumed.
+
+        Returning False would let the built-in relay send the same packet as a
+        duplicate plaintext message, so the refusal must still return True.
+        """
+        mock_matrix_client = MagicMock()
+        mock_matrix_client.rooms = {TEST_ROOM_ID_1: SimpleNamespace(encrypted=True)}
+        mock_matrix_client.e2ee_enabled = True
+        mock_matrix_client.olm = None
+        mock_matrix_client.room_send = AsyncMock()
+        mock_connect.return_value = mock_matrix_client
+        mmrelay.matrix_utils.matrix_client = mock_matrix_client
+
+        mock_config.get.return_value = [{"meshtastic_channel": 0, "id": TEST_ROOM_ID_1}]
+
+        packet = {
+            "decoded": {"portnum": TEXT_MESSAGE_APP, "text": "test"},
+            "channel": 0,
+        }
+
+        async def run_test():
+            result = await self.plugin.handle_meshtastic_message(
+                packet, "formatted_message", "longname", "meshnet_name"
+            )
+
+            # Consumed without a send: no duplicate built-in fallback.
+            self.assertTrue(result)
+            mock_matrix_client.room_send.assert_not_awaited()
+            self.plugin.logger.error.assert_called()
 
         import asyncio
 
@@ -376,6 +487,7 @@ class TestMeshRelayPlugin(unittest.TestCase):
         # Use MagicMock instead of AsyncMock to prevent coroutine warnings
         mock_matrix_client = MagicMock()
         mock_matrix_client.room_send = AsyncMock()
+        _confirm_plaintext(mock_matrix_client, TEST_ROOM_ID_1)
         mock_connect.return_value = mock_matrix_client
 
         # Mock config with channel 0 mapped (default channel)

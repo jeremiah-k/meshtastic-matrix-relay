@@ -12,6 +12,7 @@ Covers:
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -782,6 +783,368 @@ def test_main_shutdown_success_logs_close_complete(
     mock_run_blocking_with_timeout.assert_called_once()
     mock_log_ble_shutdown_state.assert_called_once_with(context="shutdown")
     mock_meshtastic_logger.info.assert_any_call("Meshtastic client closed successfully")
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_key_recovery_drains_before_client_close():
+    """Client cleanup stops key-recovery admission and drains it before the store closes.
+
+    The production cleanup path is close_matrix_client(): it must cancel and
+    drain the key recovery bound to the retiring client before the provider
+    close and the store close, and after the drain the retired client admits
+    no new key requests.
+    """
+    import asyncio
+    import logging
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from mmrelay.matrix.key_recovery import get_recovery
+
+    real_sleep = asyncio.sleep
+    real_wait_for = asyncio.wait_for
+    sequence = []
+    transmissions = []
+
+    async def _await_condition(condition, timeout: float = 2.0) -> None:
+        async def poll() -> None:
+            while not condition():
+                await real_sleep(0)
+
+        await real_wait_for(poll(), timeout)
+
+    async def _pump(ticks: int = 10) -> None:
+        for _ in range(ticks):
+            await real_sleep(0)
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+
+    async def slow_request(event, tx_id=None):
+        transmissions.append(event.session_id)
+        try:
+            await real_sleep(3600)  # held "HTTP"
+        except asyncio.CancelledError:
+            sequence.append("recovery-cancelled")
+            raise
+
+    client.request_room_key = slow_request
+
+    async def provider_close():
+        sequence.append("provider-close")
+
+    client.close = provider_close
+    database = _FakeStoreDatabase()
+    original_close = database.close
+
+    def recording_close() -> None:
+        sequence.append("store-close")
+        original_close()
+
+    database.close = recording_close
+    client.store = SimpleNamespace(database=database)
+    logger = MagicMock()
+
+    def make_event(session_id: str) -> MagicMock:
+        event = MagicMock()
+        event.event_id = f"$event-{session_id}"
+        event.session_id = session_id
+        return event
+
+    async def scenario() -> None:
+        recovery = get_recovery(client, logging.getLogger("mmrelay.test.key-recovery"))
+        assert recovery is not None
+        recovery.request(make_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: len(transmissions) == 1)
+        sequence.append("request-in-flight")
+
+        await close_matrix_client(client, logger)
+
+        assert sequence == [
+            "request-in-flight",
+            "recovery-cancelled",
+            "provider-close",
+            "store-close",
+        ]
+        assert database.closed
+
+        # After the drain the retired client admits no new key requests.
+        recovery.request(make_event("session-late"), "!room:example.org")
+        await _pump()
+        assert transmissions == ["session-1"]
+        assert (
+            len([t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+            == 0
+        )
+
+    asyncio.run(scenario())
+
+
+def test_client_close_releases_store_before_shielded_rotation_finishes():
+    """close_matrix_client releases the store without waiting out an OAuth rotation.
+
+    A key request parked inside the SDK transport's finish_task shield keeps
+    its token rotation running through cancellation. The drain's wait is
+    bounded, so the cleanup must reach the synchronous store release before
+    that rotation completes — and the rotation still finishes and persists
+    its credentials afterwards.
+    """
+    import asyncio
+    import logging
+
+    from mmrelay.matrix.client_lifecycle import close_matrix_client
+    from mmrelay.matrix.key_recovery import get_recovery
+    from mmrelay.matrix.oauth_async import finish_task
+
+    real_sleep = asyncio.sleep
+    real_wait_for = asyncio.wait_for
+    rotation_done = []
+    transmissions = []
+    release_rotation = asyncio.Event()
+
+    async def _await_condition(condition, timeout: float = 2.0) -> None:
+        async def poll() -> None:
+            while not condition():
+                await real_sleep(0)
+
+        await real_wait_for(poll(), timeout)
+
+    async def _pump(ticks: int = 10) -> None:
+        for _ in range(ticks):
+            await real_sleep(0)
+
+    client = MagicMock()
+    client.user_id = "@bot:matrix.org"
+    client.device_id = "DEVICE123"
+    client.outgoing_key_requests = {}
+
+    async def request_in_rotation(event, tx_id=None):
+        transmissions.append(event.session_id)
+
+        async def rotation() -> None:
+            # Held open by an event, not a timer: the store-release
+            # assertions below must observe a pending rotation regardless of
+            # event-loop scheduling delays.
+            await release_rotation.wait()
+            rotation_done.append(True)
+
+        # The OAuth transport finishes the rotation through cancellation.
+        await finish_task(asyncio.create_task(rotation()))
+
+    client.request_room_key = request_in_rotation
+    database = _FakeStoreDatabase()
+    client.store = SimpleNamespace(database=database)
+    logger = logging.getLogger("mmrelay.test.rotation-release")
+
+    def make_event(session_id: str) -> MagicMock:
+        event = MagicMock()
+        event.event_id = f"$event-{session_id}"
+        event.session_id = session_id
+        return event
+
+    async def scenario() -> None:
+        recovery = get_recovery(client, logger)
+        assert recovery is not None
+        recovery.request(make_event("session-1"), "!room:example.org")
+        await _await_condition(lambda: transmissions == ["session-1"])
+
+        # The bounded drain must not hold the cleanup until the 1s
+        # rotation finishes: the 0.5s close budget expires first and the
+        # store is already released through the cancellation path.
+        with pytest.raises(asyncio.TimeoutError):
+            await real_wait_for(close_matrix_client(client, logger), timeout=0.5)
+        assert database.closed
+        assert not rotation_done  # the rotation was still in flight
+
+        # Release the shielded rotation only after the store-release
+        # assertions, then let the cancelled task finish and exit.
+        release_rotation.set()
+        await _await_condition(lambda: bool(rotation_done), timeout=3.0)
+        await _pump()
+        assert (
+            len([t for t in asyncio.all_tasks() if t is not asyncio.current_task()])
+            == 0
+        )
+
+    asyncio.run(scenario())
+
+
+@patch("mmrelay.main.initialize_database")
+@patch("mmrelay.main.load_plugins")
+@patch("mmrelay.main.start_message_queue")
+@patch("mmrelay.main.connect_meshtastic")
+@patch("mmrelay.main.connect_matrix")
+@patch("mmrelay.main.join_matrix_room")
+@patch("mmrelay.main.get_message_queue")
+@patch("mmrelay.main.shutdown_plugins")
+@patch("mmrelay.main.stop_message_queue")
+def test_main_shutdown_close_timeout_releases_store_with_key_request_in_flight(
+    _mock_stop_queue,
+    _mock_shutdown_plugins,
+    mock_get_queue,
+    mock_join_room,
+    mock_connect_matrix,
+    mock_connect_meshtastic,
+    _mock_start_queue,
+    _mock_load_plugins,
+    _mock_init_db,
+    mock_config,
+):
+    """A cleanup close that times out during the key-recovery drain still releases the store.
+
+    The provider close is cancelled while the drain is waiting on an
+    in-flight key request that unwinds slowly after cancellation: the store
+    database must be released anyway and the existing "Timed out closing
+    Matrix client" line must be logged, without sleeping real seconds.
+    """
+    import logging
+
+    from mmrelay.matrix.key_recovery import get_recovery
+
+    mock_connect_meshtastic.return_value = MagicMock()
+    mock_matrix_client = MagicMock()
+    mock_matrix_client.user_id = "@bot:matrix.org"
+    mock_matrix_client.device_id = "DEVICE123"
+    mock_matrix_client.outgoing_key_requests = {}
+
+    request_started = asyncio.Event()
+
+    async def slow_request(event, tx_id=None):
+        request_started.set()
+        try:
+            await asyncio.sleep(3600)
+        finally:
+            await asyncio.shield(asyncio.sleep(1))
+
+    mock_matrix_client.request_room_key = slow_request
+
+    close_started = asyncio.Event()
+
+    async def hanging_provider_close():
+        close_started.set()
+        await asyncio.sleep(3600)
+
+    mock_matrix_client.close = hanging_provider_close
+    database = _FakeStoreDatabase()
+    mock_matrix_client.store = SimpleNamespace(database=database)
+    matrix_logger = MagicMock()
+
+    async def connect_with_in_flight_request(*args, **kwargs):
+        recovery = get_recovery(
+            mock_matrix_client, logging.getLogger("mmrelay.test.fix1")
+        )
+        assert recovery is not None
+        event = MagicMock()
+        event.event_id = "$event-shutdown"
+        event.session_id = "session-shutdown"
+        recovery.request(event, "!room:example.org")
+        # Bounded readiness: prove the recovery task really entered the
+        # request before shutdown runs, so a scheduler that never starts it
+        # fails here instead of passing without exercising the drain race.
+        await asyncio.wait_for(request_started.wait(), timeout=5)
+        return mock_matrix_client
+
+    mock_connect_matrix.side_effect = connect_with_in_flight_request
+    mock_join_room.side_effect = _async_noop
+
+    with (
+        patch("mmrelay.main.MATRIX_CLIENT_CLOSE_TIMEOUT_SECS", 0.05),
+        patch("mmrelay.main.matrix_logger", matrix_logger),
+        patch("mmrelay.main.asyncio.Event", return_value=_ImmediateEvent()),
+        patch(
+            "mmrelay.main.asyncio.get_running_loop",
+            side_effect=make_patched_get_running_loop(),
+        ),
+        patch("mmrelay.main.asyncio.to_thread", side_effect=inline_to_thread),
+        patch("mmrelay.main.meshtastic_utils.check_connection", new=_async_noop),
+    ):
+        mock_queue = MagicMock()
+        mock_queue.ensure_processor_started = MagicMock()
+        mock_get_queue.return_value = mock_queue
+        try:
+            asyncio.run(main(mock_config))
+        finally:
+            _reset_all_mmrelay_globals()
+
+    assert database.closed
+    # The close timeout fired during the recovery drain, before the
+    # provider close ran: the in-flight key request, not the provider,
+    # held the cleanup past its budget.
+    assert not close_started.is_set()
+    timeout_lines = [
+        call
+        for call in matrix_logger.error.call_args_list
+        if call.args
+        and call.args[0]
+        == "Timed out closing Matrix client during %s; continuing shutdown"
+    ]
+    assert timeout_lines, matrix_logger.error.call_args_list
+    assert timeout_lines[0].args[1] == "shutdown"
+
+
+@patch("mmrelay.main.initialize_database")
+@patch("mmrelay.main.load_plugins")
+@patch("mmrelay.main.start_message_queue")
+@patch("mmrelay.main.connect_meshtastic")
+@patch("mmrelay.main.connect_matrix")
+@patch("mmrelay.main.join_matrix_room")
+@patch("mmrelay.main.get_message_queue")
+@patch("mmrelay.main.shutdown_plugins")
+@patch("mmrelay.main.stop_message_queue")
+def test_main_shutdown_releases_matrix_crypto_store(
+    _mock_stop_queue,
+    _mock_shutdown_plugins,
+    mock_get_queue,
+    mock_join_room,
+    mock_connect_matrix,
+    mock_connect_meshtastic,
+    _mock_start_queue,
+    _mock_load_plugins,
+    _mock_init_db,
+    mock_config,
+):
+    """Shutdown closes the Matrix client's crypto store database, not just HTTP."""
+
+    mock_connect_meshtastic.return_value = MagicMock()
+    mock_matrix_client = MagicMock()
+    mock_matrix_client.close = AsyncMock()
+    database = _FakeStoreDatabase()
+    mock_matrix_client.store = SimpleNamespace(database=database)
+    mock_connect_matrix.side_effect = _make_async_return(mock_matrix_client)
+    mock_join_room.side_effect = _async_noop
+
+    with (
+        patch("mmrelay.main.asyncio.Event", return_value=_ImmediateEvent()),
+        patch(
+            "mmrelay.main.asyncio.get_running_loop",
+            side_effect=make_patched_get_running_loop(),
+        ),
+        patch("mmrelay.main.asyncio.to_thread", side_effect=inline_to_thread),
+        patch("mmrelay.main.meshtastic_utils.check_connection", new=_async_noop),
+    ):
+        mock_queue = MagicMock()
+        mock_queue.ensure_processor_started = MagicMock()
+        mock_get_queue.return_value = mock_queue
+        try:
+            asyncio.run(main(mock_config))
+        finally:
+            _reset_all_mmrelay_globals()
+
+    mock_matrix_client.close.assert_awaited_once()
+    assert database.closed
 
 
 # =============================================================================

@@ -141,6 +141,8 @@ class Plugin(BasePlugin):
 
         Normalizes and prepares the incoming Meshtastic packet and, if the packet's channel is mapped in the plugin configuration, sends a Matrix message that contains a JSON-serialized `meshtastic_packet` and a marker (`mmrelay_suppress`) identifying it as a bridged packet.
 
+        The target room's encryption state is proven before sending. On a preflight refusal nothing is sent, but the packet still counts as consumed so the built-in relay cannot send it again as a duplicate plaintext message. The packet likewise stays consumed when a send was attempted but the response does not prove an accepted Matrix event id: that unconfirmed send is logged as a diagnostic and never claimed as delivery.
+
         Parameters:
             packet: Raw Meshtastic packet (dict, JSON string, or other) to be normalized and relayed.
             formatted_message (str): Human-readable text derived from the packet (informational; not used for routing).
@@ -148,7 +150,7 @@ class Plugin(BasePlugin):
             meshnet_name (str): Name of the mesh network (informational).
 
         Returns:
-            True if the packet was sent to a mapped Matrix room, False otherwise.
+            True if the packet was consumed by this plugin (a send was attempted — confirmed or not — or the encryption policy refused before any send), False when nothing was sent and the built-in relay fallback is safe.
         """
         # Keep parameter names for keyword-arg compatibility in tests and plugin API.
         # Unused for routing in this plugin.
@@ -186,7 +188,25 @@ class Plugin(BasePlugin):
             )
             return False
 
-        await matrix_client.room_send(
+        from mmrelay.matrix.outbound import (
+            OutboundPolicyError,
+            accepted_event_id,
+            confirmed_room_encryption,
+        )
+
+        try:
+            await confirmed_room_encryption(matrix_client, target_room_id)
+        except OutboundPolicyError as exc:
+            self.logger.error(
+                "Refusing mesh relay to room %s: %s",
+                target_room_id,
+                exc.reason,
+            )
+            # Stay consumed: returning False would let the built-in relay
+            # send this packet again as a duplicate plaintext message.
+            return True
+
+        response = await matrix_client.room_send(
             room_id=target_room_id,
             message_type=MATRIX_EVENT_TYPE_ROOM_MESSAGE,
             content={
@@ -196,6 +216,15 @@ class Plugin(BasePlugin):
                 "body": FORMAT_PROCESSED_PACKET.format(packet_type=packet_type),
             },
         )
+
+        # The send was attempted, so the packet stays consumed: returning
+        # False would let the built-in relay send it again as a duplicate
+        # plaintext message. Delivery is never claimed without an accepted
+        # event id.
+        if accepted_event_id(response, target_room_id) is None:
+            self.logger.warning(
+                "Mesh relay send to room %s was not confirmed", target_room_id
+            )
 
         return True
 

@@ -9,6 +9,7 @@ from typing import Any, Optional, cast
 from nio import AsyncClient
 
 import mmrelay.matrix_utils as facade
+from mmrelay.matrix.client_lifecycle import close_matrix_client
 from mmrelay.matrix.compat import (
     format_e2ee_install_command,
     format_e2ee_unavailable_message,
@@ -393,9 +394,9 @@ async def _close_matrix_client_after_failure(
     client: AsyncClient | None, context: str
 ) -> None:
     """
-    Close the provided Matrix AsyncClient and clear the module-level client reference when appropriate.
+    Close the provided Matrix AsyncClient, release its crypto store, and clear the module-level client reference when appropriate.
 
-    Closes the given client instance, re-raises asyncio.CancelledError, and suppresses common nio/network exceptions; uses the `context` string in debug log messages when suppressing errors. If the module-global `matrix_client` refers to the same instance, it is set to None.
+    Closes the given client instance — draining the provider close, then releasing the store database even when the HTTP close fails — re-raises asyncio.CancelledError, and suppresses common nio/network exceptions; uses the `context` string in debug log messages when suppressing errors. If the module-global `matrix_client` refers to the same instance, it is set to None.
 
     Parameters:
         client (AsyncClient | None): The Matrix client to close; no action is taken if None.
@@ -404,7 +405,7 @@ async def _close_matrix_client_after_failure(
     if not client:
         return
     try:
-        await client.close()
+        await close_matrix_client(client, facade.logger)
     except asyncio.CancelledError:
         raise
     except facade.NIO_COMM_EXCEPTIONS:

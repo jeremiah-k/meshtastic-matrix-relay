@@ -750,15 +750,17 @@ def reset_meshtastic_globals():
             setattr(mu, attr_name, original_value)
 
 
-@pytest.fixture
-def reset_matrix_utils_globals():
+@contextlib.contextmanager
+def reset_matrix_utils_globals_state():
     """
-    Temporarily reset key module-level state in mmrelay.matrix_utils for a test and restore it on teardown.
+    Reset key module-level state in mmrelay.matrix_utils and restore it on exit.
 
     Saves the original values of attributes such as `matrix_client`, `matrix_rooms`, and `bot_user_id`;
-    sets those attributes to clean defaults for duration of the test, yields control to test,
-    and restores the saved values on teardown. The module's `logger` and `config`
-    are intentionally left unchanged.
+    sets those attributes to clean defaults for the duration of the context,
+    and restores the saved values on exit. The module's `logger` and `config`
+    are intentionally left unchanged. Use this directly from setUp-style
+    harnesses (unittest.TestCase ignores pytest usefixtures marks) or via
+    the `reset_matrix_utils_globals` fixture.
     """
     import mmrelay.matrix_utils
 
@@ -774,11 +776,20 @@ def reset_matrix_utils_globals():
     mmrelay.matrix_utils.matrix_rooms = None
     mmrelay.matrix_utils.bot_user_id = None
 
-    yield
+    try:
+        yield
+    finally:
+        # Restore original values (including Nones) to avoid state leakage,
+        # on both normal and exceptional exits.
+        for attr_name, original_value in original_values.items():
+            setattr(mmrelay.matrix_utils, attr_name, original_value)
 
-    # Restore original values (including Nones) to avoid state leakage
-    for attr_name, original_value in original_values.items():
-        setattr(mmrelay.matrix_utils, attr_name, original_value)
+
+@pytest.fixture
+def reset_matrix_utils_globals():
+    """Temporarily reset mmrelay.matrix_utils state for a test; see the context manager."""
+    with reset_matrix_utils_globals_state():
+        yield
 
 
 @pytest.fixture

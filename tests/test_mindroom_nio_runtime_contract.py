@@ -228,3 +228,248 @@ def test_installed_mindroom_nio_parses_attachment_room_state_evidence() -> None:
         timeout=30,
     )  # nosec B603
     assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_real_login_error_keeps_http_status_separate() -> None:
+    """A real SDK parse keeps the integer HTTP status distinct from the errcode."""
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, LoginError, SyncError
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                transport = SimpleNamespace(
+                    status=503, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_FORBIDDEN", "error": "Invalid password",
+                    }}),
+                )
+                login_error = await client.create_matrix_response(LoginError, transport)
+                assert isinstance(login_error, LoginError), login_error
+                assert login_error.status_code == "M_FORBIDDEN"
+                assert type(login_error.http_status) is int
+                assert login_error.http_status == 503
+                assert login_error.transport_response is transport
+
+                sync_error = await client.create_matrix_response(SyncError, transport)
+                assert isinstance(sync_error, SyncError), sync_error
+                assert sync_error.status_code == "M_FORBIDDEN"
+                assert sync_error.http_status == 503
+
+                from mmrelay.matrix.response import http_status, matrix_errcode
+                assert http_status(login_error) == 503
+                assert matrix_errcode(login_error) == "M_FORBIDDEN"
+                assert http_status(sync_error) == 503
+                assert matrix_errcode(sync_error) == "M_FORBIDDEN"
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_real_logout_responses_carry_http_status_evidence() -> None:
+    """A real SDK parse must separate logout HTTP status from the errcode."""
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, LogoutError, LogoutResponse
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                success_transport = SimpleNamespace(
+                    status=200, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{}},),
+                )
+                logout_ok = await client.create_matrix_response(
+                    LogoutResponse, success_transport,
+                )
+                assert isinstance(logout_ok, LogoutResponse), logout_ok
+                assert logout_ok.transport_response.status == 200
+
+                unknown_token_transport = SimpleNamespace(
+                    status=401, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_UNKNOWN_TOKEN", "error": "Unknown token",
+                    }},),
+                )
+                logout_401 = await client.create_matrix_response(
+                    LogoutError, unknown_token_transport,
+                )
+                assert isinstance(logout_401, LogoutError), logout_401
+                assert logout_401.status_code == "M_UNKNOWN_TOKEN"
+                assert type(logout_401.http_status) is int
+                assert logout_401.http_status == 401
+                assert logout_401.soft_logout is False
+                assert logout_401.transport_response is unknown_token_transport
+
+                proxy_transport = SimpleNamespace(
+                    status=503, content_type="application/json",
+                    content_disposition=None,
+                    json=AsyncMock(return_value={{
+                        "errcode": "M_UNKNOWN_TOKEN", "error": "Unknown token",
+                    }},),
+                )
+                logout_503 = await client.create_matrix_response(
+                    LogoutError, proxy_transport,
+                )
+                assert isinstance(logout_503, LogoutError), logout_503
+                assert logout_503.status_code == "M_UNKNOWN_TOKEN"
+                assert logout_503.http_status == 503
+
+                from mmrelay.matrix.response import http_status, matrix_errcode
+                assert http_status(logout_ok) == 200
+                assert http_status(logout_401) == 401
+                assert matrix_errcode(logout_401) == "M_UNKNOWN_TOKEN"
+                assert http_status(logout_503) == 503
+                assert matrix_errcode(logout_503) == "M_UNKNOWN_TOKEN"
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout
+
+
+def test_installed_mindroom_nio_parses_upload_confirmation_shapes() -> None:
+    """The real upload parser carries the exact evidence the URI gate consumes.
+
+    ``AsyncClient.create_matrix_response`` builds the upload answer through
+    ``UploadResponse.from_dict`` and the transport reply: a schema-valid
+    success body parses as an ``UploadResponse`` regardless of the HTTP
+    status, with the status only on ``transport_response`` and no explicit
+    ``http_status`` on success, while an error-shaped body over 503 parses
+    as an ``UploadError`` stamped with the transport status. The same run
+    parses successful 200 and success-shaped 503 send bodies, so
+    ``accepted_upload_uri`` must accept the confirmed upload and refuse the
+    success-shaped 503 one, and ``accepted_event_id`` must do the same for
+    the sends — never fake-only parsing evidence.
+    """
+    expected_version = _mindroom_pin()
+    script = textwrap.dedent(f"""
+        import asyncio
+        from importlib.metadata import version
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from nio import AsyncClient, RoomSendResponse, UploadError, UploadResponse
+
+        import mmrelay.matrix_utils  # facade must load before matrix.outbound
+
+        assert version("mindroom-nio") == {expected_version!r}
+
+        async def check():
+            client = AsyncClient("https://example.org", "@bot:example.org")
+            try:
+                room_id = "!room:example.org"
+
+                def transport(status, body):
+                    return SimpleNamespace(
+                        status=status,
+                        content_type="application/json",
+                        content_disposition=None,
+                        json=AsyncMock(return_value=dict(body)),
+                    )
+
+                upload_ok = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(200, {{"content_uri": "mxc://[2001:db8::1]:8448/AbC_123"}}),
+                )
+                assert isinstance(upload_ok, UploadResponse), upload_ok
+                assert upload_ok.content_uri == "mxc://[2001:db8::1]:8448/AbC_123"
+                assert upload_ok.transport_response.status == 200
+                assert getattr(upload_ok, "http_status", None) is None
+
+                upload_shaped = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(503, {{"content_uri": "mxc://example.org/AbC_123"}}),
+                )
+                assert isinstance(upload_shaped, UploadResponse), upload_shaped
+                assert upload_shaped.transport_response.status == 503
+
+                upload_err = await client.create_matrix_response(
+                    UploadResponse,
+                    transport(
+                        503,
+                        {{"errcode": "M_UNKNOWN", "error": "storage unavailable"}},
+                    ),
+                )
+                assert isinstance(upload_err, UploadError), upload_err
+                assert upload_err.http_status == 503
+                assert upload_err.status_code == "M_UNKNOWN"
+
+                send_ok = await client.create_matrix_response(
+                    RoomSendResponse,
+                    transport(200, {{"event_id": "$confirmed"}}),
+                    (room_id,),
+                )
+                assert isinstance(send_ok, RoomSendResponse), send_ok
+                assert send_ok.event_id == "$confirmed"
+                assert send_ok.room_id == room_id
+
+                send_shaped = await client.create_matrix_response(
+                    RoomSendResponse,
+                    transport(503, {{"event_id": "$confirmed"}}),
+                    (room_id,),
+                )
+                assert isinstance(send_shaped, RoomSendResponse), send_shaped
+                assert send_shaped.transport_response.status == 503
+
+                from mmrelay.matrix.outbound import (
+                    accepted_event_id,
+                    accepted_upload_uri,
+                )
+                assert (
+                    accepted_upload_uri(upload_ok)
+                    == "mxc://[2001:db8::1]:8448/AbC_123"
+                )
+                assert accepted_upload_uri(upload_shaped) is None
+                assert accepted_upload_uri(upload_err) is None
+                assert accepted_event_id(send_ok, room_id) == "$confirmed"
+                assert accepted_event_id(send_shaped, room_id) is None
+            finally:
+                await client.close()
+
+        asyncio.run(check())
+        """)
+    result = subprocess.run(
+        [sys.executable, "-I", "-c", script],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )  # nosec B603
+    assert result.returncode == 0, result.stderr or result.stdout

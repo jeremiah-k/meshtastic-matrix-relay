@@ -16,15 +16,27 @@ import asyncio
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from meshtastic import BROADCAST_NUM
+from nio import RoomSendError, RoomSendResponse
 
 from mmrelay.constants.formats import DEFAULT_CHANNEL, TEXT_MESSAGE_APP
 from mmrelay.constants.messages import PING_RESPONSE
 from mmrelay.plugins.ping_plugin import Plugin, match_case
+
+
+def _send_response(room_id: str, status: int = 200) -> RoomSendResponse:
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def _accepted_send(room_id: str, *_args: object, **_kwargs: object) -> RoomSendResponse:
+    return _send_response(room_id)
 
 
 class TestMatchCase(unittest.TestCase):
@@ -59,7 +71,7 @@ class TestPingPlugin(unittest.TestCase):
         self.plugin.logger = MagicMock()
         self.plugin.is_channel_enabled = MagicMock(return_value=True)
         self.plugin.get_response_delay = MagicMock(return_value=1.0)
-        self.plugin.send_matrix_message = AsyncMock()
+        self.plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
         self.plugin.send_message = MagicMock()
 
     def test_plugin_name(self):
@@ -945,7 +957,7 @@ class TestPingPluginMatrixHandling(unittest.TestCase):
     def setUp(self):
         self.plugin = Plugin()
         self.plugin.logger = MagicMock()
-        self.plugin.send_matrix_message = AsyncMock()
+        self.plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
         self.plugin.send_matrix_reaction = AsyncMock()
 
     def test_handle_room_message_no_match(self):
@@ -996,6 +1008,32 @@ class TestPingPluginMatrixHandling(unittest.TestCase):
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:matrix.org", event.event_id, "❌"
             )
+
+        asyncio.run(run_test())
+
+    def test_handle_room_message_unaccepted_reply_is_consumed_without_success(self):
+        self.plugin.matches = MagicMock(return_value=True)
+        room = MagicMock()
+        room.room_id = "!test:matrix.org"
+        event = MagicMock()
+
+        async def run_test() -> None:
+            for response in (
+                None,
+                RoomSendError(message="denied", status_code="M_FORBIDDEN"),
+                _send_response(room.room_id, status=503),
+                _send_response("!other:matrix.org", status=200),
+            ):
+                self.plugin.send_matrix_message = AsyncMock(return_value=response)
+                self.plugin.send_matrix_reaction = AsyncMock()
+                result = await self.plugin.handle_room_message(
+                    room, event, "bot: !ping"
+                )
+                self.assertTrue(result)
+                self.plugin.send_matrix_message.assert_awaited_once_with(
+                    room.room_id, PING_RESPONSE
+                )
+                self.plugin.send_matrix_reaction.assert_not_called()
 
         asyncio.run(run_test())
 

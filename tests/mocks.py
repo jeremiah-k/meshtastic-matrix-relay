@@ -257,7 +257,6 @@ nio_mock.RoomMessageNotice = MockRoomMessageNotice
 nio_mock.RoomMessageText = MockRoomMessageText
 nio_mock.RoomEncryptionEvent = MockRoomEncryptionEvent
 nio_mock.MegolmEvent = MockMegolmEvent
-nio_mock.UploadResponse = MagicMock()
 nio_mock.WhoamiError = MockWhoamiError
 nio_mock.SyncError = MockSyncError
 
@@ -286,6 +285,17 @@ class MockRoomSendResponse:
 nio_mock.RoomSendResponse = MockRoomSendResponse
 
 
+class MockUploadResponse:
+    """Model a successful media upload with its SDK response fields."""
+
+    def __init__(self, content_uri: str):
+        self.content_uri = content_uri
+        self.transport_response = None
+
+
+nio_mock.UploadResponse = MockUploadResponse
+
+
 class MockRoomGetStateEventError:
     """Represent the SDK's room-specific HTTP state-query rejection."""
 
@@ -300,6 +310,26 @@ class MockRoomGetStateEventError:
 
 
 nio_mock.RoomGetStateEventError = MockRoomGetStateEventError
+
+
+class MockRoomGetStateEventResponse:
+    """Model the SDK's typed room state-event response."""
+
+    def __init__(
+        self,
+        content: dict,
+        event_type: str,
+        state_key: str,
+        room_id: str,
+    ) -> None:
+        self.content = content
+        self.event_type = event_type
+        self.state_key = state_key
+        self.room_id = room_id
+        self.transport_response = None
+
+
+nio_mock.RoomGetStateEventResponse = MockRoomGetStateEventResponse
 
 
 # Mock ToDevice response classes for isinstance checks

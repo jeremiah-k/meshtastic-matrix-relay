@@ -5,13 +5,21 @@ exponential backoff.
 """
 
 import asyncio
+import math
 import secrets
-from typing import Any, cast
+from typing import Any, Literal, cast
 
+from aiohttp import ClientConnectionError
 from nio import RoomSendError
 
 import mmrelay.matrix_utils as facade
 from mmrelay.matrix.canonical_outbound import render_matrix_relay_content
+from mmrelay.matrix.outbound import (
+    OutboundPolicyError,
+    accepted_event_id,
+    confirmed_room_encryption,
+)
+from mmrelay.matrix.response import http_status, matrix_errcode, retry_after_seconds
 
 __all__ = [
     "_get_e2ee_error_message",
@@ -56,6 +64,87 @@ def _retry_backoff_delay(
     return min(base_delay * (2.0**attempt_index), max_delay)
 
 
+def _retryable_comm_exceptions() -> tuple[type[BaseException], ...]:
+    """Return the transport errors a bounded retry may still deliver.
+
+    Read through the facade at exception time so callers can distinguish
+    transport errors from the protocol errors that can never succeed on
+    retry. ``asyncio.TimeoutError`` is classified before these and is not
+    part of the tuple. The raw ``ClientConnectionError`` is what the SDK
+    raises from ``room_send`` once its own retry limits are exhausted
+    (MMRelay runs ``max_timeouts=0``), so a dropped connection retries
+    within the existing bounded budget; certificate-connection failures
+    subclass it and inherit the same bounded retry, matching the key
+    recovery classification.
+    """
+    return (
+        facade.NioLocalTransportError,
+        facade.NioRemoteTransportError,
+        ClientConnectionError,
+    )
+
+
+def _protocol_comm_exceptions() -> tuple[type[BaseException], ...]:
+    """Return the protocol errors raised before the request can be delivered.
+
+    Retrying these cannot help: the request failed inside the SDK before
+    reaching the homeserver transport.
+    """
+    return (
+        facade.NioLocalProtocolError,
+        facade.NioRemoteProtocolError,
+    )
+
+
+def _room_send_failure_kind(
+    response: object,
+) -> Literal["definitive", "transient", "unknown"]:
+    """Classify a room-send failure for the retry loop.
+
+    HTTP status evidence comes first through A1's ``http_status``: a hard
+    429 or 5xx is transient, and any other hard status is definitive. Only
+    when no hard status is available — including conflicting explicit and
+    transport statuses, which ``http_status`` refuses — is the Matrix
+    errcode consulted through A1's ``matrix_errcode`` as a definitive
+    label. Responses carrying neither kind of evidence are unknown. Only a
+    hard transient status authorizes a retry.
+    """
+    status = http_status(response)
+    if status is not None:
+        if status == 429 or 500 <= status <= 599:
+            return "transient"
+        return "definitive"
+    if matrix_errcode(response) is not None:
+        return "definitive"
+    return "unknown"
+
+
+def _finite_retry_after_seconds(response: object) -> float | None:
+    """Return the server-requested retry cooldown in seconds, or ``None``.
+
+    Delegates to :func:`mmrelay.matrix.response.retry_after_seconds` so the
+    send loop and the encryption-state proof read ``retry_after_ms`` the
+    same way; see that helper for the accepted evidence.
+    """
+    return retry_after_seconds(response)
+
+
+def _send_failure_evidence(response: object) -> str:
+    """Describe a failed send with hard status and errcode evidence only.
+
+    The result never carries the server's free-text message, request
+    bodies, tokens, or message content.
+    """
+    parts = []
+    status = http_status(response)
+    if status is not None:
+        parts.append(f"status={status}")
+    errcode = matrix_errcode(response)
+    if errcode is not None:
+        parts.append(f"errcode={errcode}")
+    return " ".join(parts) if parts else "no hard status"
+
+
 async def _send_matrix_message_with_retry(
     matrix_client: Any,
     room_id: str,
@@ -66,48 +155,43 @@ async def _send_matrix_message_with_retry(
     transaction_id: str | None = None,
 ) -> Any:
     """
-    Send a message to a Matrix room, retrying on transient failures with exponential backoff.
+    Send a message to a Matrix room with bounded, classified retries.
 
-    This function will not send to an encrypted room if the client has E2EE disabled; in that case it returns `None`. It retries on transient errors such as timeouts and network/transport exceptions.
+    Every attempt first proves the room's encryption state through the
+    shared outbound policy. A policy refusal raises no retry and sends
+    nothing, returning `None`; a transient proof failure (a state-read
+    timeout or transport error, or a typed 429/5xx state read reported as
+    ``unconfirmable_state``) retries the proof inside the same budget,
+    honoring a ``retry_after_ms`` cooldown that fits ``max_delay`` and
+    stopping when it exceeds the cap. Retries otherwise apply only to
+    transient evidence: send timeouts, transport errors, and typed errors
+    whose hard HTTP status is 429 or 5xx. A server cooldown
+    (`retry_after_ms`) is honored exactly when it is finite, non-negative,
+    and at most `max_delay`; a longer cooldown stops without retrying or
+    shortening it. Definitive failures (other hard statuses, or an M_*
+    errcode when no hard status is available) and protocol errors stop
+    without retry. A response proving an accepted event id is returned
+    unchanged; any other success-shaped or unknown response stops
+    unconfirmed. Exhaustion returns `None`.
 
     Parameters:
         matrix_client: The Matrix AsyncClient instance used to send the message.
         room_id: The Matrix room ID to send the message to.
         content: The message content dictionary to pass to the Matrix `room_send` API.
         max_retries: Maximum number of retry attempts (default 3).
-        base_delay: Initial backoff delay in seconds (used to compute exponential backoff).
+        base_delay: Initial delay in seconds (used to compute exponential backoff).
         max_delay: Maximum backoff delay in seconds.
         transaction_id: Optional Matrix transaction ID to reuse across retries for idempotent send semantics.
 
     Returns:
-        The response object returned by the client's send call on success, `None` if sending was blocked due to E2EE being disabled for an encrypted room or if all retries are exhausted.
+        The response object returned by the client's send call when it proves an accepted event id, `None` when the encryption proof refuses the send, the failure is not retryable, or all retries are exhausted.
     """
     rng = secrets.SystemRandom()
     stable_transaction_id = transaction_id or f"mmrelay-{secrets.token_hex(16)}"
 
     for attempt in range(max_retries + 1):
         try:
-            room = (
-                matrix_client.rooms.get(room_id)
-                if matrix_client and hasattr(matrix_client, "rooms")
-                else None
-            )
-
-            if (
-                room
-                and getattr(room, "encrypted", False)
-                and not getattr(matrix_client, "e2ee_enabled", False)
-            ):
-                room_name = getattr(room, "display_name", room_id)
-                error_message = await _get_e2ee_error_message()
-                facade.logger.error(
-                    f"BLOCKED: Cannot send message to encrypted room '{room_name}' ({room_id})"
-                )
-                facade.logger.error(f"Reason: {error_message}")
-                facade.logger.info(
-                    "Tip: Run 'mmrelay config check' to validate your E2EE setup"
-                )
-                return None
+            await confirmed_room_encryption(matrix_client, room_id)
 
             response = await asyncio.wait_for(
                 matrix_client.room_send(
@@ -119,6 +203,55 @@ async def _send_matrix_message_with_retry(
                 ),
                 timeout=facade.MATRIX_ROOM_SEND_TIMEOUT,
             )
+        except OutboundPolicyError as exc:
+            if exc.reason == "unconfirmable_state":
+                cooldown = exc.retry_after
+                if cooldown is not None and (
+                    cooldown > max_delay or not math.isfinite(cooldown)
+                ):
+                    facade.logger.error(
+                        "Homeserver cooldown for the encryption-state read of Matrix "
+                        "room %s exceeds the %.0fs retry cap; not retrying",
+                        room_id,
+                        max_delay,
+                    )
+                    return None
+                if attempt < max_retries:
+                    # The encryption-state proof itself failed transiently (a
+                    # timeout, transport error, or typed 429/5xx state read):
+                    # nothing was sent, so spend the existing retry budget
+                    # proving the state again. A server cooldown is honored
+                    # exactly when it fits the cap. Policy refusals (inactive
+                    # client, unknown state, unproven plaintext, unavailable
+                    # E2EE) stay terminal.
+                    if cooldown is not None:
+                        facade.logger.warning(
+                            "Homeserver cooldown for the encryption-state read of "
+                            "Matrix room %s (attempt %d/%d): %s; retrying in %.1fs",
+                            room_id,
+                            attempt + 1,
+                            max_retries + 1,
+                            exc.reason,
+                            cooldown,
+                        )
+                        await asyncio.sleep(cooldown)
+                        continue
+                    delay = _retry_backoff_delay(attempt, base_delay, max_delay)
+                    jitter = rng.uniform(0, delay * 0.1)
+                    total_delay = delay + jitter
+                    facade.logger.warning(
+                        f"Cannot confirm encryption state for Matrix room {room_id} "
+                        f"(attempt {attempt + 1}/{max_retries + 1}): {exc.reason}, "
+                        f"retrying in {total_delay:.1f}s..."
+                    )
+                    await asyncio.sleep(total_delay)
+                    continue
+            facade.logger.error(
+                "Refusing to send message to room %s: %s",
+                room_id,
+                exc.reason,
+            )
+            return None
         except asyncio.TimeoutError:
             if attempt < max_retries:
                 delay = _retry_backoff_delay(attempt, base_delay, max_delay)
@@ -133,14 +266,15 @@ async def _send_matrix_message_with_retry(
                 facade.logger.exception(
                     f"Timeout sending message to Matrix room {room_id} after {max_retries + 1} attempts"
                 )
+                return None
 
-        except facade.NIO_COMM_EXCEPTIONS as e:
+        except _retryable_comm_exceptions() as exc:
             if attempt < max_retries:
                 delay = _retry_backoff_delay(attempt, base_delay, max_delay)
                 jitter = rng.uniform(0, delay * 0.1)
                 total_delay = delay + jitter
                 facade.logger.warning(
-                    f"Network error sending to Matrix room {room_id} (attempt {attempt + 1}/{max_retries + 1}): {e}, "
+                    f"Network error sending to Matrix room {room_id} (attempt {attempt + 1}/{max_retries + 1}): {type(exc).__name__}, "
                     f"retrying in {total_delay:.1f}s..."
                 )
                 await asyncio.sleep(total_delay)
@@ -148,31 +282,78 @@ async def _send_matrix_message_with_retry(
                 facade.logger.exception(
                     f"Error sending message to Matrix room {room_id} after {max_retries + 1} attempts"
                 )
+                return None
+
+        except _protocol_comm_exceptions() as exc:
+            facade.logger.error(
+                "Protocol error sending to Matrix room %s after %d attempts: %s",
+                room_id,
+                attempt + 1,
+                type(exc).__name__,
+            )
+            return None
+
         else:
             if isinstance(response, RoomSendError):
-                if attempt < max_retries:
-                    delay = _retry_backoff_delay(attempt, base_delay, max_delay)
-                    jitter = rng.uniform(0, delay * 0.1)
-                    total_delay = delay + jitter
-                    facade.logger.warning(
-                        "API error sending to Matrix room %s (attempt %d/%d): %s, "
-                        "retrying in %.1fs...",
-                        room_id,
-                        attempt + 1,
-                        max_retries + 1,
-                        getattr(response, "message", response),
-                        total_delay,
-                    )
-                    await asyncio.sleep(total_delay)
-                else:
+                if _room_send_failure_kind(response) == "transient":
+                    cooldown = _finite_retry_after_seconds(response)
+                    if cooldown is not None and (
+                        cooldown > max_delay or not math.isfinite(cooldown)
+                    ):
+                        facade.logger.error(
+                            "Homeserver cooldown for Matrix room %s exceeds the %.0fs retry cap; not retrying (%s)",
+                            room_id,
+                            max_delay,
+                            _send_failure_evidence(response),
+                        )
+                        return None
+                    if attempt < max_retries and cooldown is not None:
+                        facade.logger.warning(
+                            "Homeserver cooldown for Matrix room %s (attempt %d/%d): %s; retrying in %.1fs",
+                            room_id,
+                            attempt + 1,
+                            max_retries + 1,
+                            _send_failure_evidence(response),
+                            cooldown,
+                        )
+                        await asyncio.sleep(cooldown)
+                        continue
+                    if attempt < max_retries:
+                        delay = _retry_backoff_delay(attempt, base_delay, max_delay)
+                        jitter = rng.uniform(0, delay * 0.1)
+                        total_delay = delay + jitter
+                        facade.logger.warning(
+                            "API error sending to Matrix room %s (attempt %d/%d): %s, "
+                            "retrying in %.1fs...",
+                            room_id,
+                            attempt + 1,
+                            max_retries + 1,
+                            getattr(response, "message", response),
+                            total_delay,
+                        )
+                        await asyncio.sleep(total_delay)
+                        continue
                     facade.logger.error(
                         "API error sending to Matrix room %s after %d attempts: %s",
                         room_id,
                         max_retries + 1,
                         getattr(response, "message", response),
                     )
-            else:
+                    return None
+                facade.logger.error(
+                    "Send to Matrix room %s failed (%s); not retrying",
+                    room_id,
+                    _send_failure_evidence(response),
+                )
+                return None
+            if accepted_event_id(response, room_id) is not None:
                 return response
+            facade.logger.error(
+                "Send to Matrix room %s was not confirmed by the response; not retrying (%s)",
+                room_id,
+                _send_failure_evidence(response),
+            )
+            return None
 
     return None
 
@@ -197,7 +378,7 @@ async def matrix_relay(
     """
     Relay a Meshtastic-originated message into a Matrix room and optionally persist a Meshtastic↔Matrix mapping.
 
-    Formats the provided Meshtastic text for Matrix (plain and HTML/quoted forms as appropriate), sends it to the specified Matrix room with the chosen msgtype, and when message storage is enabled, records a mapping from the Meshtastic message to the created Matrix event to support cross-network replies and reactions. The function respects room encryption/E2EE constraints and logs send/storage failures without raising.
+    Formats the provided Meshtastic text for Matrix (plain and HTML/quoted forms as appropriate), sends it to the specified Matrix room with the chosen msgtype, and when message storage is enabled, records a mapping from the Meshtastic message to the created Matrix event to support cross-network replies and reactions. The success log, the stored mapping, and pruning run only when the send response proves an accepted Matrix event id; an unconfirmed send is logged as a failure and stores nothing. The function respects room encryption/E2EE constraints and logs send/storage failures without raising.
 
     Parameters:
         room_id (str): Matrix room ID or alias to send the message into.
@@ -357,16 +538,26 @@ async def matrix_relay(
             )
 
             if response is None:
+                # The send loop returns None both for a policy refusal before
+                # any attempt (already logged with its reason) and for
+                # exhausted retries, so this diagnostic must not claim that
+                # retries happened.
                 facade.logger.error(
-                    f"Failed to send message to Matrix room {room_id} after all retry attempts. "
+                    f"Failed to send message to Matrix room {room_id}. "
                     f"Message may be lost."
                 )
                 return
 
+            event_id = accepted_event_id(response, room_id)
+            if event_id is None:
+                facade.logger.error(
+                    "Send to Matrix room %s was not confirmed; message may be lost",
+                    room_id,
+                )
+                return
+
             facade.logger.info(f"Sent inbound radio message to matrix room: {room_id}")
-            event_id = getattr(response, "event_id", None)
-            if event_id:
-                facade.logger.debug(f"Message event_id: {event_id}")
+            facade.logger.debug(f"Message event_id: {event_id}")
 
         except facade.NIO_COMM_EXCEPTIONS:
             facade.logger.exception(f"Error sending message to Matrix room {room_id}")
@@ -376,21 +567,19 @@ async def matrix_relay(
             storage_enabled
             and meshtastic_id is not None
             and not emote
-            and getattr(response, "event_id", None) is not None
+            and event_id is not None
         ):
             try:
-                event_id = getattr(response, "event_id", None)
-                if isinstance(event_id, str):
-                    await facade.async_store_message_map(
-                        meshtastic_id,
-                        event_id,
-                        room_id,
-                        meshtastic_text if meshtastic_text else message,
-                        meshtastic_meshnet=relay_meshnet_name,
-                    )
-                    facade.logger.debug(
-                        f"Stored message map for meshtastic_id: {meshtastic_id}"
-                    )
+                await facade.async_store_message_map(
+                    meshtastic_id,
+                    event_id,
+                    room_id,
+                    meshtastic_text if meshtastic_text else message,
+                    meshtastic_meshnet=relay_meshnet_name,
+                )
+                facade.logger.debug(
+                    f"Stored message map for meshtastic_id: {meshtastic_id}"
+                )
 
                 if msgs_to_keep > 0:
                     await facade.async_prune_message_map(msgs_to_keep)

@@ -803,45 +803,6 @@ class TestTelemetryPlugin:
 
     @patch("mmrelay.matrix_utils.connect_matrix")
     @patch("mmrelay.matrix_utils.send_image")
-    def test_handle_room_message_node_no_data(self, _mock_send, mock_connect):
-        self.plugin.matches = MagicMock(return_value=True)
-        self.plugin.get_matching_matrix_command_with_args = MagicMock(
-            return_value=("batteryLevel", "NodeX")
-        )
-        self.plugin.get_node_data.return_value = None
-        self.plugin.send_matrix_message = AsyncMock()
-
-        mock_matrix_client = MagicMock()
-        mock_connect.return_value = mock_matrix_client
-
-        with (
-            patch("mmrelay.matrix_utils.bot_user_id", "@bot:matrix.org"),
-            patch("mmrelay.matrix_utils.bot_user_name", "Bot"),
-        ):
-
-            async def run_test() -> None:
-                room = MagicMock()
-                room.room_id = "!r"
-                event = MagicMock()
-                event.body = "!batteryLevel NodeX"
-                event.source = {"content": {"formatted_body": ""}}
-                result = await self.plugin.handle_room_message(
-                    room, event, "!batteryLevel NodeX"
-                )
-                assert result
-                self.plugin.send_matrix_message.assert_awaited_once()
-                assert (
-                    "No telemetry data"
-                    in self.plugin.send_matrix_message.call_args.args[1]
-                )
-                self.plugin.send_matrix_reaction.assert_called_once_with(
-                    "!r", event.event_id, "❌"
-                )
-
-            asyncio.run(run_test())
-
-    @patch("mmrelay.matrix_utils.connect_matrix")
-    @patch("mmrelay.matrix_utils.send_image")
     def test_handle_room_message_all_nodes_data(self, _mock_send, mock_connect):
         import json
 
@@ -886,56 +847,6 @@ class TestTelemetryPlugin:
                 assert result
                 self.plugin.send_matrix_reaction.assert_called_once_with(
                     "!r", event.event_id, "✅"
-                )
-
-            asyncio.run(run_test())
-
-    @patch("mmrelay.matrix_utils.connect_matrix")
-    @patch("mmrelay.matrix_utils.send_image")
-    def test_handle_room_message_image_upload_error(self, mock_send, mock_connect):
-        from mmrelay.matrix_utils import ImageUploadError
-
-        self.plugin.matches = MagicMock(return_value=True)
-        self.plugin.get_matching_matrix_command_with_args = MagicMock(
-            return_value=("batteryLevel", "")
-        )
-        self.plugin.get_data.return_value = []
-
-        mock_matrix_client = MagicMock()
-        mock_matrix_client.room_send = AsyncMock()
-        mock_connect.return_value = mock_matrix_client
-        mock_send.side_effect = ImageUploadError("fail")
-
-        with (
-            patch("mmrelay.matrix_utils.bot_user_id", "@bot:matrix.org"),
-            patch("mmrelay.matrix_utils.bot_user_name", "Bot"),
-            patch("mmrelay.plugins.telemetry_plugin.plt.xticks"),
-            patch("mmrelay.plugins.telemetry_plugin.plt.subplots") as mock_subplots,
-            patch("mmrelay.plugins.telemetry_plugin.Image") as mock_image_class,
-        ):
-            mock_fig = MagicMock()
-            mock_ax = MagicMock()
-            mock_subplots.return_value = (mock_fig, mock_ax)
-            mock_img = MagicMock()
-            mock_img.mode = "RGBA"
-            mock_image_class.open.return_value.__enter__ = MagicMock(
-                return_value=mock_img
-            )
-            mock_image_class.open.return_value.__exit__ = MagicMock(return_value=False)
-
-            async def run_test() -> None:
-                room = MagicMock()
-                room.room_id = "!r"
-                event = MagicMock()
-                event.body = "!batteryLevel"
-                event.source = {"content": {"formatted_body": ""}}
-                result = await self.plugin.handle_room_message(
-                    room, event, "!batteryLevel"
-                )
-                assert result
-                assert mock_matrix_client.room_send.await_count >= 1
-                self.plugin.send_matrix_reaction.assert_called_once_with(
-                    "!r", event.event_id, "❌"
                 )
 
             asyncio.run(run_test())

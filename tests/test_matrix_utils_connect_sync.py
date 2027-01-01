@@ -5,6 +5,9 @@ and startup robustness during Matrix connection establishment.
 """
 
 import asyncio
+import contextlib
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -246,13 +249,14 @@ async def test_connect_matrix_sync_validation_error_retries_with_invite_safe_fil
 
     # Set up two sync calls: first fails with ValidationError, second succeeds
     call_count = [0]
+    sync_calls: list[dict] = []
 
-    async def mock_sync(*_args, **_kwargs):
+    async def mock_sync(*_args, **kwargs):
         """Test helper that simulates a sync operation failing once with a ValidationError and succeeding thereafter.
 
-        On each invocation this increments the enclosing `call_count[0]` counter. The first call raises a
-        jsonschema.exceptions.ValidationError to simulate an invite-safe filtering error; subsequent calls
-        return a simple success sentinel.
+        On each invocation this increments the enclosing `call_count[0]` counter and records the call's
+        keyword arguments. The first call raises a jsonschema.exceptions.ValidationError to simulate an
+        invite-safe filtering error; subsequent calls return a simple success sentinel.
 
         Raises:
             jsonschema.exceptions.ValidationError: on the first invocation.
@@ -260,6 +264,7 @@ async def test_connect_matrix_sync_validation_error_retries_with_invite_safe_fil
         Returns:
             SimpleNamespace: A success sentinel object on invocations after the first.
         """
+        sync_calls.append(kwargs)
         call_count[0] += 1
         if call_count[0] == 1:
             # First sync raises ValidationError (caught, triggers invite-safe filter)
@@ -319,6 +324,12 @@ async def test_connect_matrix_sync_validation_error_retries_with_invite_safe_fil
     # Verify that sync was called twice (initial failed, retry with invite-safe filter)
     assert call_count[0] == 2
 
+    # Both the initial sync and the invite-safe retry retain full room state,
+    # and the retry carries the invite-safe filter.
+    assert sync_calls[0]["full_state"] is True
+    assert sync_calls[1]["full_state"] is True
+    assert sync_calls[1]["sync_filter"] == {"room": {"invite": {"limit": 0}}}
+
     # Verify logging of retry behavior
     mock_logger.warning.assert_any_call(
         "Retrying initial sync without invites to tolerate invalid invite_state payloads."
@@ -327,6 +338,208 @@ async def test_connect_matrix_sync_validation_error_retries_with_invite_safe_fil
     # Verify invite-safe filter attributes were set explicitly on the client.
     assert "mmrelay_sync_filter" in mock_client.__dict__
     assert "mmrelay_first_sync_filter" in mock_client.__dict__
+
+
+@contextlib.contextmanager
+def _restore_connect_globals():
+    """Restore every matrix_utils/config global a successful connect replaces.
+
+    connect_matrix(config) rewrites config, matrix_rooms, bot_user_id,
+    matrix_homeserver, matrix_access_token and config_module.relay_config in
+    addition to matrix_client; clearing matrix_client alone leaves those
+    values visible to later tests.
+    """
+    names = (
+        "config",
+        "matrix_client",
+        "matrix_rooms",
+        "bot_user_id",
+        "matrix_homeserver",
+        "matrix_access_token",
+    )
+    saved = {name: getattr(matrix_utils_module, name, None) for name in names}
+    saved_relay_config = getattr(config_module, "relay_config", None)
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            setattr(matrix_utils_module, name, value)
+        config_module.relay_config = saved_relay_config
+
+
+@pytest.mark.asyncio
+async def test_invite_safe_retry_paths_keep_full_state_with_saved_token(monkeypatch):
+    """Both invite-safe retries keep full room state and never clear a saved sync token.
+
+    Drives the real connect path with a recording fake client.sync across three
+    scenarios: a loaded saved token (both retry sites), a no-token control, and a
+    cancellation inside the invite-ignoring fallback (failure cleanup plus
+    descriptor restoration).
+    """
+    import jsonschema
+
+    invite_safe_filter = {"room": {"invite": {"limit": 0}}}
+    config = {
+        "matrix": {
+            "homeserver": "https://example.org",
+            "access_token": "token",
+            "bot_user_id": "@bot:example.org",
+        },
+        "matrix_rooms": [{"id": "!room:example", "meshtastic_channel": 0}],
+    }
+
+    # The suite mocks the nio package without its responses submodule, so the
+    # invite-ignoring fallback's `import nio.responses` needs a stub module
+    # whose SyncResponse carries the descriptor the real SDK defines. The
+    # mocked parent module auto-creates a MagicMock for any missing
+    # attribute, and `import nio.responses as ...` binds the parent
+    # attribute first, so the stub must be bound both in sys.modules and on
+    # the parent module; otherwise the fallback patches a throwaway mock.
+    stub_responses = types.ModuleType("nio.responses")
+
+    def _sentinel_get_invite_state(parsed_dict):
+        return []
+
+    stub_sync_response = type(
+        "SyncResponse",
+        (),
+        {"_get_invite_state": staticmethod(_sentinel_get_invite_state)},
+    )
+    stub_responses.SyncResponse = stub_sync_response
+    monkeypatch.setitem(sys.modules, "nio.responses", stub_responses)
+    monkeypatch.setattr(sys.modules["nio"], "responses", stub_responses, raising=False)
+    original_descriptor = vars(stub_sync_response).get("_get_invite_state")
+
+    def validation_error() -> jsonschema.exceptions.ValidationError:
+        """Build a fresh ValidationError like a non-compliant sync response."""
+        return jsonschema.ValidationError(  # type: ignore[attr-defined]
+            message="Invalid schema",
+            path=(),
+            schema_path=(),
+        )
+
+    def make_client_with_recording_sync(outcomes, loaded_sync_token):
+        """Build a mock client whose sync raises/returns outcomes in order and records kwargs."""
+        sync_calls: list[dict] = []
+        descriptor_snapshots: list[object] = []
+
+        async def recording_sync(**kwargs):
+            sync_calls.append(kwargs)
+            # Snapshot the stub descriptor at each sync so the assertions can
+            # prove the fallback patched this class instead of a mock.
+            descriptor_snapshots.append(
+                vars(stub_sync_response).get("_get_invite_state")
+            )
+            outcome = outcomes[len(sync_calls) - 1]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+
+        mock_client = MagicMock()
+        mock_client.rooms = {}
+        mock_client.loaded_sync_token = loaded_sync_token
+        mock_client.sync = recording_sync
+        mock_client.should_upload_keys = False
+        mock_client.get_displayname = AsyncMock(
+            return_value=SimpleNamespace(displayname="Bot")
+        )
+        mock_client.close = AsyncMock()
+        return mock_client, sync_calls, descriptor_snapshots
+
+    with (
+        _restore_connect_globals(),
+        patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),
+        patch(
+            "mmrelay.matrix_utils._resolve_aliases_in_mapping",
+            AsyncMock(return_value=None),
+        ),
+        patch(
+            "mmrelay.matrix_utils._display_room_channel_mappings",
+            lambda *_args, **_kwargs: None,
+        ),
+        patch(
+            "mmrelay.e2ee_utils.get_e2ee_status",
+            return_value={"overall_status": "ok"},
+        ),
+        patch("mmrelay.e2ee_utils.get_room_encryption_warnings", return_value=[]),
+        patch("mmrelay.matrix_utils.logger"),
+        patch("mmrelay.matrix_utils.matrix_client", None),
+    ):
+        # Scenario 1: saved token loaded; both retry sites keep full state and
+        # the loaded cursor survives the retries (no clearing).
+        mock_client, sync_calls, descriptor_during_sync = (
+            make_client_with_recording_sync(
+                [validation_error(), validation_error(), SimpleNamespace()],
+                "saved-cursor",
+            )
+        )
+
+        def fake_async_client(*_args, **_kwargs):
+            return mock_client
+
+        with patch("mmrelay.matrix_utils.AsyncClient", fake_async_client):
+            await connect_matrix(config)
+
+        assert len(sync_calls) == 3
+        assert sync_calls[0]["full_state"] is True
+        assert sync_calls[1]["full_state"] is True
+        assert sync_calls[1]["sync_filter"] == invite_safe_filter
+        assert sync_calls[2]["full_state"] is True
+        assert sync_calls[2]["sync_filter"] == invite_safe_filter
+        assert mock_client.loaded_sync_token == "saved-cursor"
+        assert "mmrelay_sync_filter" in mock_client.__dict__
+        assert "mmrelay_first_sync_filter" in mock_client.__dict__
+        # The first two syncs ran unpatched; the fallback patched this class
+        # during the third and restored it afterwards.
+        assert descriptor_during_sync[:2] == [original_descriptor, original_descriptor]
+        assert descriptor_during_sync[2] is not original_descriptor
+        assert vars(stub_sync_response).get("_get_invite_state") is original_descriptor
+        matrix_utils_module.matrix_client = None
+
+        # Scenario 2 (no-token control): retries still keep full state when no
+        # cursor was loaded, and nothing invents or clears one.
+        mock_client_no_token, sync_calls_no_token, _ = make_client_with_recording_sync(
+            [validation_error(), validation_error(), SimpleNamespace()],
+            "",
+        )
+
+        def fake_async_client_no_token(*_args, **_kwargs):
+            return mock_client_no_token
+
+        with patch("mmrelay.matrix_utils.AsyncClient", fake_async_client_no_token):
+            await connect_matrix(config)
+
+        assert sync_calls_no_token[0]["full_state"] is True
+        assert sync_calls_no_token[1]["full_state"] is True
+        assert sync_calls_no_token[2]["full_state"] is True
+        assert mock_client_no_token.loaded_sync_token == ""
+        matrix_utils_module.matrix_client = None
+
+        # Scenario 3: cancellation inside the invite-ignoring fallback must
+        # propagate, close the client, restore the patched descriptor, and
+        # leave the saved cursor untouched.
+        mock_client_cancelled, _sync_calls_cancelled, descriptor_during_cancel = (
+            make_client_with_recording_sync(
+                [validation_error(), validation_error(), asyncio.CancelledError()],
+                "saved-cursor",
+            )
+        )
+
+        def fake_async_client_cancelled(*_args, **_kwargs):
+            return mock_client_cancelled
+
+        with patch("mmrelay.matrix_utils.AsyncClient", fake_async_client_cancelled):
+            with pytest.raises(asyncio.CancelledError):
+                await connect_matrix(config)
+
+        assert mock_client_cancelled.close.await_count == 1
+        assert mock_client_cancelled.loaded_sync_token == "saved-cursor"
+        # Cancellation struck inside the patch window, yet the descriptor is
+        # restored on the same class the fallback patched.
+        assert descriptor_during_cancel[2] is not original_descriptor
+        assert vars(stub_sync_response).get("_get_invite_state") is original_descriptor
 
 
 @pytest.mark.asyncio
@@ -483,3 +696,135 @@ async def test_connect_matrix_failure_does_not_publish_partial_shared_state(
     assert matrix_utils_module.matrix_rooms == existing_config["matrix_rooms"]
     assert matrix_utils_module.matrix_client is None
     mock_client.close.assert_awaited_once()
+
+
+class _FakeStoreDatabase:
+    """Recorder standing in for the SDK's leased SQLite store database."""
+
+    def __init__(self) -> None:
+        self.closed = False
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _client_with_store_database() -> tuple[MagicMock, _FakeStoreDatabase]:
+    """Build a mock Matrix client carrying a recorder store database."""
+    client = MagicMock()
+    client.rooms = {}
+    client.should_upload_keys = False
+    client.close = AsyncMock()
+    client.get_displayname = AsyncMock(return_value=SimpleNamespace(displayname="Bot"))
+    database = _FakeStoreDatabase()
+    client.store = SimpleNamespace(database=database)
+    return client, database
+
+
+_FAILED_CONNECT_CONFIG = {
+    "matrix": {
+        "homeserver": "https://example.org",
+        "access_token": "token",
+        "bot_user_id": "@bot:example.org",
+    },
+    "matrix_rooms": [{"id": "!room:example", "meshtastic_channel": 0}],
+}
+
+
+@pytest.mark.asyncio
+async def test_failed_connect_closes_crypto_store():
+    """Failed connect cleanup closes the crypto store database and leaves no retired client published."""
+    mock_client, database = _client_with_store_database()
+    mock_client.sync = AsyncMock(side_effect=RuntimeError("sync failed"))
+
+    with (
+        patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),
+        patch(
+            "mmrelay.matrix_utils._resolve_and_load_credentials",
+            AsyncMock(
+                return_value=matrix_utils_module.MatrixAuthInfo(
+                    homeserver="https://example.org",
+                    access_token="token",
+                    user_id="@bot:example.org",
+                    device_id=None,
+                    credentials=None,
+                    credentials_path=None,
+                )
+            ),
+        ),
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(False, None)),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            lambda **_kwargs: mock_client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._perform_matrix_login",
+            AsyncMock(return_value=None),
+        ),
+        patch("mmrelay.matrix_utils.logger"),
+        patch("mmrelay.matrix_utils.matrix_client", None),
+    ):
+        with pytest.raises(RuntimeError, match="sync failed"):
+            await connect_matrix(_FAILED_CONNECT_CONFIG)
+
+        assert database.closed
+        assert mock_client.close.await_count == 1
+        assert matrix_utils_module.matrix_client is None
+
+
+@pytest.mark.asyncio
+async def test_failed_connect_store_close_keeps_published_replacement():
+    """A client published while connect cleanup runs must survive the retired client's teardown."""
+    replacement = SimpleNamespace(name="replacement-client")
+    mock_client, database = _client_with_store_database()
+
+    async def publish_replacement_then_fail(**_kwargs):
+        matrix_utils_module.matrix_client = replacement
+        raise RuntimeError("sync failed")
+
+    mock_client.sync = publish_replacement_then_fail
+
+    with (
+        patch("mmrelay.matrix_utils._create_ssl_context", lambda: MagicMock()),
+        patch("mmrelay.matrix_utils.os.path.exists", return_value=False),
+        patch("mmrelay.matrix_utils.os.path.isfile", return_value=False),
+        patch(
+            "mmrelay.matrix_utils._resolve_and_load_credentials",
+            AsyncMock(
+                return_value=matrix_utils_module.MatrixAuthInfo(
+                    homeserver="https://example.org",
+                    access_token="token",
+                    user_id="@bot:example.org",
+                    device_id=None,
+                    credentials=None,
+                    credentials_path=None,
+                )
+            ),
+        ),
+        patch(
+            "mmrelay.matrix_utils._configure_e2ee",
+            AsyncMock(return_value=(False, None)),
+        ),
+        patch(
+            "mmrelay.matrix_utils._initialize_matrix_client",
+            lambda **_kwargs: mock_client,
+        ),
+        patch(
+            "mmrelay.matrix_utils._perform_matrix_login",
+            AsyncMock(return_value=None),
+        ),
+        patch("mmrelay.matrix_utils.logger"),
+        patch("mmrelay.matrix_utils.matrix_client", None),
+    ):
+        with pytest.raises(RuntimeError, match="sync failed"):
+            await connect_matrix(_FAILED_CONNECT_CONFIG)
+
+        assert database.closed
+        assert matrix_utils_module.matrix_client is replacement

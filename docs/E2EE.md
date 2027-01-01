@@ -110,7 +110,38 @@ MMRelay manages encryption devices automatically:
   bootstrap; unsupported providers and bootstrap failures are logged and remain
   non-fatal
 - Uses `ignore_unverified_devices=True` for reliable room operation
-- Automatically requests missing room keys when an event cannot be decrypted
+- Requests missing room keys when an event cannot be decrypted, through a
+  bounded per-client scheduler (see
+  [Missing-key recovery](#missing-key-recovery))
+
+### Missing-key recovery
+
+When an encrypted event cannot be decrypted, MMRelay schedules a room-key
+request through a bounded, per-client scheduler instead of blocking the event
+stream on key-request HTTP:
+
+- At most four key requests run concurrently; at most 32 sessions wait in the
+  queue, and overflow is dropped with a rate-limited warning.
+- At most 32 outstanding key requests are admitted across the SDK's persistent
+  registry; while the registry is at that cap, new and queued recoveries are
+  dropped with a rate-limited warning instead of growing it further.
+- Each recovery run gets at most three attempts, about ten seconds each, with
+  transient transport failures retried inside that budget under one
+  transaction id per run; a later decryption failure starts a fresh run with
+  a fresh transaction id.
+- Requests are deduplicated per room and session against the SDK's own
+  outstanding-request registry. A request already pending — including one
+  left over from a previous process — is a no-op: MMRelay does not wait on
+  it, resend it, expire it, or mutate SDK queues. A session that stays
+  pending is reported through a rate-limited diagnostic for operator
+  investigation instead of an automatic replay.
+- Recovery work is drained when the Matrix client closes, before the crypto
+  store is released, so shutdown still releases the store.
+
+A successful key request does not decrypt or re-deliver events that already
+failed; MMRelay does not replay them. Only an event that arrives after the key
+is stored can decrypt. Logs carry room and event identifiers only — never
+session ids, keys, or message content.
 
 ### Message flow
 
@@ -120,8 +151,10 @@ MMRelay manages encryption devices automatically:
    - Encrypts if needed, then sends to Matrix
 2. **Incoming (Matrix -> Meshtastic)**
    - MMRelay receives a Matrix message (encrypted or plaintext)
-   - If encrypted and key is missing, MMRelay requests the key
-   - On a later sync, MMRelay decrypts and forwards to Meshtastic
+   - If encrypted and key is missing, MMRelay requests the key; the failed
+     event itself is not replayed
+   - Once the key is stored, a later event decrypts on the next sync pass and
+     is forwarded to Meshtastic
 
 ## Security considerations
 
@@ -437,14 +470,95 @@ key sharing has not completed.
 
 **What to do**:
 
-- Check subsequent logs for key-request activity; MMRelay requests missing keys automatically
-- Let sync complete, then verify whether decryption succeeds on the next event pass
+- Check subsequent logs for key-request activity; MMRelay requests missing keys
+  automatically through the bounded scheduler (see
+  [Missing-key recovery](#missing-key-recovery))
+- Let sync complete, then verify whether a newly arriving event decrypts; the
+  failed event itself is not replayed
 - If the session is invalid, authenticate again; this retains local encryption keys:
 
 ```bash
 mmrelay auth logout
 mmrelay auth login
 ```
+
+### "Refusing to send message to room" in logs
+
+**Problem**: You see `Refusing to send message to room <room ID>: <reason>` and
+the message is not delivered. The same line is logged for plugin sends (for
+example a command reply or a map or telemetry fallback notice, which is then
+suppressed).
+
+**Explanation**: Before every ordinary Matrix send, MMRelay proves the room's
+encryption state. When that proof fails, nothing is sent — no plaintext can
+leak into an unconfirmed room — and the relay logs one line with a stable,
+content-free `reason`. This is runtime evidence about the room state or the
+E2EE environment, not a configuration error. A room the client does not hold
+yet (for example one joined before the first sync response) is proven by the
+same typed state read: a same-room `404` with `M_NOT_FOUND` proves plaintext,
+and a typed 2xx `m.room.encryption` response proves encryption (still
+requiring working E2EE).
+
+**What to do** (by `reason`):
+
+- `e2ee_unavailable` — the room is encrypted but Matrix E2EE is not working in
+  this environment. Install the `mmrelay[e2e]` extra (see
+  [Requirements and platform support](#requirements-and-platform-support)),
+  confirm no conflicting `matrix-nio` installation
+  ([Supported provider](#supported-provider)), and verify the configured
+  provider starts. On Windows, send to unencrypted rooms instead.
+- `unknown_state` — the client holds a room object whose cached encryption
+  flag is not a boolean. Let a sync cycle finish and send again.
+- `unconfirmable_state` — the homeserver state read timed out, failed at
+  transport, or answered with a transient 429/5xx. The send loop retries that
+  proof within its bounded retry budget (honoring a server cooldown that fits
+  the cap and stopping when it does not). Check homeserver reachability and
+  retry when it answers normally.
+- `plaintext_unproven` — the server answered the state read, but the response
+  could not prove the room's encryption state (neither a typed plaintext 404
+  nor a typed encrypted proof). Check that the relay account can still read
+  the room's state (membership and permissions) and that no proxy or gateway
+  is rewriting responses.
+- `inactive_client` — the send used a client instance that is no longer the
+  active one, typically during a restart or relogin. Retry once the relay has
+  settled.
+
+Refused sends are not queued for later delivery. A refusal after an earlier
+attempt of the same send (for example a send that timed out and then failed the
+state proof on retry) does not prove the earlier attempt was not delivered:
+check whether the message reached the room before resending. Mesh Beacon
+announcements are the exception to the queueing rule — a refused announcement
+stays pending and is attempted again when a matching beacon arrives, reusing
+its saved transaction id so a request that already landed is deduplicated.
+
+### "Matrix sync poll failed" in logs
+
+**Problem**: You see `Matrix sync poll failed (status=..., errcode=...);
+retrying in N seconds` and Matrix syncing pauses.
+
+**Explanation**: The homeserver answered a sync poll with an error, often a
+rate limit (`M_LIMIT_EXCEEDED` with a server delay). MMRelay surfaces that
+returned error to its supervisor, keeps the saved credentials — a failed poll
+is not lost authentication, and no re-authentication is attempted — and waits
+out the server's cooldown (never shorter than five seconds) before resuming
+polling. The wait is interruptible: shutdown remains responsive throughout. A
+very large but valid cooldown is honored as written, so a broken or hostile
+homeserver can keep Matrix syncing paused until a poll succeeds or the relay
+is stopped; the log names the honored delay.
+
+**What to do**:
+
+- For `status=429`, wait for the named cooldown; the relay resumes by itself.
+- For `status=503` or repeated failures, check homeserver health. The relay
+  keeps retrying on the server's stated cadence and does not remove
+  credentials.
+- Readiness note: MMRelay's ready file reports startup and queue health, not
+  live Matrix reachability. Transient sync-poll failures — including a 429
+  cooldown — do not delay readiness once startup and queue prerequisites
+  complete: the ready file is published before the first cooldown wait, and
+  once published, later poll failures do not revoke it. Shutdown and
+  non-transient startup failures still gate publication. Monitor Matrix
+  polling separately if your supervision depends on the ready file.
 
 ### "Encrypted by a device not verified by its owner" in Element
 

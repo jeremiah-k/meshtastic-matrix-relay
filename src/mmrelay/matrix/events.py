@@ -18,8 +18,6 @@ from nio import (
     RoomMessageEmote,
     RoomMessageNotice,
     RoomMessageText,
-    ToDeviceError,
-    ToDeviceResponse,
 )
 
 try:
@@ -35,6 +33,7 @@ from nio.events.room_events import RoomMemberEvent
 
 import mmrelay.matrix_utils as facade
 from mmrelay.constants.formats import MATRIX_SUPPRESS_KEY
+from mmrelay.matrix.key_recovery import get_recovery
 from mmrelay.matrix.peer_context import (
     PeerClaimWarningLimiter,
     carries_medre_relay_claim,
@@ -92,10 +91,15 @@ __all__ = [
 
 async def on_decryption_failure(room: MatrixRoom, event: MegolmEvent) -> None:
     """
-    Handle a MegolmEvent that could not be decrypted by requesting missing session keys with exponential backoff retry.
+    Handle a MegolmEvent that could not be decrypted by scheduling bounded background key recovery.
 
-    If the module-level Matrix client is available, this sets the event's room_id, constructs a to-device key request for the missing Megolm session, and and sends it to the device that holds the keys. Uses exponential backoff retry
-    to handle transient federation delays. Logs outcomes and returns without action if no matrix client or device id is available.
+    If the module-level Matrix client is available, this sets the event's
+    room_id and hands the failed decryption to the key recovery scheduler
+    bound to that client, which deduplicates per session, checks the SDK's
+    outstanding requests, and transmits through request_room_key with bounded
+    attempts in the background. The callback itself never waits on key-request
+    HTTP, so later callbacks are not serialized behind it. Logs outcomes and
+    returns without action if no matrix client or device id is available.
 
     Parameters:
         room (MatrixRoom): The room where the decryption failure occurred.
@@ -121,81 +125,16 @@ async def on_decryption_failure(room: MatrixRoom, event: MegolmEvent) -> None:
         )
         return
 
-    request = event.as_key_request(
-        facade.matrix_client.user_id, facade.matrix_client.device_id
-    )
-
-    for attempt in range(facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS):
-        is_last_attempt = attempt >= facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS - 1
-        backoff_delay = (
-            facade._retry_backoff_delay(
-                attempt,
-                facade.E2EE_KEY_REQUEST_BASE_DELAY,
-                facade.E2EE_KEY_REQUEST_MAX_DELAY,
-            )
-            if not is_last_attempt
-            else None
+    recovery = get_recovery(facade.matrix_client, facade.logger)
+    if recovery is None:
+        facade.logger.error(
+            "Cannot request keys for event %s: no key recovery available for "
+            "this client",
+            event.event_id,
         )
-        try:
-            response = await asyncio.wait_for(
-                facade.matrix_client.to_device(request),
-                timeout=facade.MATRIX_TO_DEVICE_TIMEOUT,
-            )
-            if isinstance(response, ToDeviceResponse):
-                facade.logger.info(
-                    f"Requested keys for failed decryption of event {event.event_id} "
-                    f"(attempt {attempt + 1}/{facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS})"
-                )
-                await asyncio.sleep(facade.E2EE_KEY_SHARING_DELAY_SECONDS)
-                return
-            elif isinstance(response, ToDeviceError):
-                error_details = getattr(response, "message", str(response))
-                facade.logger.warning(
-                    "Key request for event %s failed on attempt %s/%s: %s",
-                    event.event_id,
-                    attempt + 1,
-                    facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS,
-                    error_details,
-                )
-                if is_last_attempt:
-                    facade.logger.error(
-                        "Failed to request keys for event %s after %s attempts. Last error: %s",
-                        event.event_id,
-                        facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS,
-                        error_details,
-                    )
-                    return
-            else:
-                response_type = type(response).__name__
-                facade.logger.warning(
-                    "Unexpected key request response type %s for event %s (attempt %s/%s)",
-                    response_type,
-                    event.event_id,
-                    attempt + 1,
-                    facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS,
-                )
-                if is_last_attempt:
-                    facade.logger.error(
-                        "Failed to request keys for event %s after %s attempts due to unexpected response type %s",
-                        event.event_id,
-                        facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS,
-                        response_type,
-                    )
-                    return
-        except facade.NIO_COMM_EXCEPTIONS:
-            if is_last_attempt:
-                facade.logger.exception(
-                    f"Failed to request keys for event {event.event_id} "
-                    f"after {facade.E2EE_KEY_REQUEST_MAX_ATTEMPTS} attempts"
-                )
-                return
-            facade.logger.warning(
-                f"Key request attempt {attempt + 1} failed for event {event.event_id}, retrying..."
-            )
-            facade.logger.debug("Key request failure details", exc_info=True)
+        return
 
-        if backoff_delay is not None:
-            await asyncio.sleep(backoff_delay)
+    recovery.request(event, room.room_id)
 
 
 def _plugins_owning_room(candidates: list[str]) -> list[Any]:

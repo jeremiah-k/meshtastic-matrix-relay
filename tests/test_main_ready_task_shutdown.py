@@ -178,6 +178,7 @@ async def test_main_cleans_up_ready_task_on_shutdown(tmp_path, monkeypatch) -> N
 
     mock_matrix_client = AsyncMock()
     mock_matrix_client.add_event_callback = MagicMock()
+    mock_matrix_client.add_response_callback = MagicMock()
     mock_matrix_client.close = AsyncMock()
     event_factory = _EventFactory()
     captured_ready_event: _ControllableEvent | None = None

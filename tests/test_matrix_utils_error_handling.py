@@ -12,10 +12,132 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from mmrelay.matrix_utils import _get_detailed_matrix_error_message
+
+
+def _make_sdk_login_error(**overrides):
+    """Build a response shaped like the SDK's LoginError with typed evidence.
+
+    Mirrors the real ``ErrorResponse`` field layout (``message``, ``status_code``
+    errcode string, ``retry_after_ms``, ``soft_logout``, ``http_status``,
+    ``transport_response``) as verified in the installed mindroom-nio package;
+    real parsed shapes are proven in ``tests/test_mindroom_nio_runtime_contract.py``
+    because this suite replaces ``sys.modules["nio"]`` with a mock in-process.
+    """
+    fields = {
+        "message": "Invalid password",
+        "status_code": "M_FORBIDDEN",
+        "retry_after_ms": None,
+        "soft_logout": False,
+        "http_status": 503,
+        "transport_response": None,
+    }
+    fields.update(overrides)
+    return SimpleNamespace(**fields)
+
+
+def test_http_status_separates_errcode_and_rejects_conflicts():
+    """Integer HTTP status and Matrix errcode stay separate; conflicts yield None."""
+    from mmrelay.matrix.response import http_status, matrix_errcode
+
+    login_error = _make_sdk_login_error()
+    assert http_status(login_error) == 503
+    assert matrix_errcode(login_error) == "M_FORBIDDEN"
+
+    conflicting = _make_sdk_login_error()
+    conflicting.transport_response = SimpleNamespace(status=403)
+    assert http_status(conflicting) is None
+
+
+def test_http_status_reads_transport_status_when_explicit_absent():
+    """The transport status is hard evidence when http_status is absent."""
+    from mmrelay.matrix.response import http_status
+
+    response = SimpleNamespace(
+        status_code="M_LIMIT_EXCEEDED",
+        transport_response=SimpleNamespace(status=429),
+    )
+
+    assert http_status(response) == 429
+
+
+def test_http_status_rejects_bool_and_malformed_evidence():
+    """Booleans and malformed values are never accepted as a status."""
+    from mmrelay.matrix.response import http_status
+
+    assert http_status(SimpleNamespace(http_status=True)) is None
+    assert http_status(SimpleNamespace(http_status="503")) is None
+    assert (
+        http_status(SimpleNamespace(transport_response=SimpleNamespace(status="403")))
+        is None
+    )
+    assert http_status(SimpleNamespace()) is None
+
+
+def test_http_status_conflict_reports_differing_hard_statuses():
+    """Explicit and transport statuses that differ are reported as conflicting."""
+    from mmrelay.matrix.response import http_status_conflict
+
+    conflicting = SimpleNamespace(
+        http_status=503,
+        transport_response=SimpleNamespace(status=403),
+    )
+    assert http_status_conflict(conflicting) is True
+    assert http_status_conflict(SimpleNamespace(http_status=503)) is False
+    assert http_status_conflict(SimpleNamespace()) is False
+
+
+def test_matrix_errcode_reads_errcode_attribute_and_ignores_numeric():
+    """M_* errcodes are read from either attribute; numeric values are not errcodes."""
+    from mmrelay.matrix.response import matrix_errcode
+
+    assert matrix_errcode(SimpleNamespace(errcode="M_UNKNOWN", status_code=429)) == (
+        "M_UNKNOWN"
+    )
+    assert matrix_errcode(SimpleNamespace(status_code=429)) is None
+    assert matrix_errcode(SimpleNamespace(status_code="not_an_errcode")) is None
+
+
+def test_matrix_errcode_rejects_malformed_values():
+    """A hostile or malformed errcode value is evidence-free, like an absent one.
+
+    The homeserver controls the errcode field; only a value that
+    full-matches ``M_`` plus uppercase letters, digits, and underscores
+    is returned, so diagnostics can never log a forged multi-line label.
+    """
+    from mmrelay.matrix.response import matrix_errcode
+
+    assert (
+        matrix_errcode(SimpleNamespace(status_code="M_FORBIDDEN\nforged line")) is None
+    )
+    assert matrix_errcode(SimpleNamespace(status_code="M_X Y")) is None
+    assert matrix_errcode(SimpleNamespace(status_code="m_forbidden")) is None
+
+
+def test_forged_errcode_never_reaches_sync_poll_failed_output():
+    """A multi-line forged errcode is dropped from SyncPollFailed evidence."""
+    import asyncio
+
+    from mmrelay.matrix.sync_failure import SyncPollFailed, on_sync_error
+
+    response = SimpleNamespace(
+        message="hostile body",
+        status_code="M_FORBIDDEN\nforged line",
+        retry_after_ms=45000,
+    )
+
+    with pytest.raises(SyncPollFailed) as excinfo:
+        asyncio.run(on_sync_error(response))
+
+    assert excinfo.value.errcode is None
+    assert excinfo.value.retry_after == 45.0
+    assert "forged" not in str(excinfo.value)
+    assert "\n" not in str(excinfo.value)
 
 
 class FakeNioErrorResponse:
@@ -353,6 +475,138 @@ class TestDetailedSyncErrorMessage(unittest.TestCase):
             result,
             "Unable to determine specific error - likely a network connectivity issue",
         )
+
+    def test_typed_http_status_5xx_beats_forbidden_errcode(self):
+        """A hostile 5xx carrying M_FORBIDDEN must be reported as a server error."""
+        response = SimpleNamespace(
+            message=None,
+            status_code="M_FORBIDDEN",
+            http_status=503,
+            transport_response=SimpleNamespace(status=503),
+        )
+
+        result = _get_detailed_matrix_error_message(response)
+
+        self.assertEqual(
+            result,
+            "Server error (HTTP 503) - the Matrix server is experiencing issues",
+        )
+
+    def test_typed_http_statuses_use_existing_wording(self):
+        """Typed hard statuses keep the existing 401/403/404/429 wording."""
+        cases = [
+            (
+                SimpleNamespace(
+                    message=None, status_code="M_UNKNOWN_TOKEN", http_status=401
+                ),
+                "Authentication failed - invalid or expired credentials",
+            ),
+            (
+                SimpleNamespace(
+                    message=None, status_code="M_FORBIDDEN", http_status=403
+                ),
+                "Access forbidden - check user permissions",
+            ),
+            (
+                SimpleNamespace(
+                    message=None, status_code="M_NOT_FOUND", http_status=404
+                ),
+                "Server not found - check homeserver URL",
+            ),
+            (
+                SimpleNamespace(
+                    message=None, status_code="M_LIMIT_EXCEEDED", http_status=429
+                ),
+                "Rate limited - too many requests",
+            ),
+        ]
+        for response, expected in cases:
+            with self.subTest(http_status=response.http_status):
+                result = _get_detailed_matrix_error_message(response)
+                self.assertEqual(result, expected)
+
+    def test_errcode_without_http_status_maps_without_http_label(self):
+        """An errcode-only response maps to errcode wording, never an HTTP label."""
+        response = SimpleNamespace(message=None, status_code="M_FORBIDDEN")
+
+        result = _get_detailed_matrix_error_message(response)
+
+        self.assertEqual(result, "Access forbidden - check user permissions")
+        self.assertNotIn("HTTP", result)
+
+    def test_errcode_only_diagnostics_map_without_http_label(self):
+        """Errcode-only M_UNKNOWN_TOKEN and M_LIMIT_EXCEEDED keep mapped wording."""
+        cases = [
+            (
+                SimpleNamespace(message=None, status_code="M_UNKNOWN_TOKEN"),
+                "Authentication failed - invalid or expired credentials",
+            ),
+            (
+                SimpleNamespace(message=None, status_code="M_LIMIT_EXCEEDED"),
+                "Rate limited - too many requests",
+            ),
+        ]
+        for response, expected in cases:
+            with self.subTest(errcode=response.status_code):
+                result = _get_detailed_matrix_error_message(response)
+                self.assertEqual(result, expected)
+                self.assertNotIn("HTTP", result)
+
+    def test_malformed_errcode_cannot_forge_diagnostic_output(self):
+        """A malformed errcode is dropped: no forged text or line break leaks."""
+        cases = ["M_FORBIDDEN\nforged line", "M_X Y", "m_forbidden"]
+        for errcode in cases:
+            with self.subTest(errcode=errcode):
+                response = SimpleNamespace(message=None, status_code=errcode)
+                result = _get_detailed_matrix_error_message(response)
+                self.assertNotIn("forged", result)
+                self.assertNotIn("\n", result)
+                self.assertNotIn("HTTP", result)
+
+    def test_conflicting_hard_statuses_avoid_credentials_wording(self):
+        """Conflicting hard statuses must not classify as forbidden credentials."""
+        response = SimpleNamespace(
+            message=None,
+            status_code="M_FORBIDDEN",
+            http_status=503,
+            transport_response=SimpleNamespace(status=403),
+        )
+
+        result = _get_detailed_matrix_error_message(response)
+
+        self.assertNotIn("forbidden", result.lower())
+        self.assertNotIn("HTTP", result)
+        self.assertEqual(result, "Network connectivity issue or server unreachable")
+
+    def test_malformed_http_status_is_ignored(self):
+        """A non-integer http_status is not classified as a hard status."""
+        response = MagicMock()
+        response.message = None
+        response.status_code = None
+        response.http_status = "503"
+        del response.transport_response
+
+        result = _get_detailed_matrix_error_message(response)
+
+        self.assertEqual(
+            result,
+            "Network connectivity issue or server unreachable",
+        )
+
+    def test_secret_bearing_html_body_gets_generic_safe_text(self):
+        """HTML bodies carrying secret-looking text collapse to generic safe text."""
+
+        class SecretHtmlError:
+            def __str__(self):
+                return "<html>502 Bad Gateway access_token=EXAMPLE_SECRET_TOKEN</html>"
+
+        result = _get_detailed_matrix_error_message(SecretHtmlError())
+
+        self.assertEqual(
+            result,
+            "Network connectivity issue or server unreachable",
+        )
+        self.assertNotIn("EXAMPLE_SECRET_TOKEN", result)
 
 
 class TestMatrixLoginErrorHandling(unittest.TestCase):

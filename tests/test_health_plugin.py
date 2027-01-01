@@ -14,13 +14,26 @@ import asyncio
 import os
 import sys
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 # Add src to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from nio import RoomSendError, RoomSendResponse
+
 from mmrelay.constants.plugins import LOW_BATTERY_THRESHOLD_PERCENT
 from mmrelay.plugins.health_plugin import Plugin
+
+
+def _send_response(room_id: str, status: int = 200) -> RoomSendResponse:
+    response = RoomSendResponse("$sent", room_id)
+    response.transport_response = SimpleNamespace(status=status)
+    return response
+
+
+def _accepted_send(room_id: str, *_args: object, **_kwargs: object) -> RoomSendResponse:
+    return _send_response(room_id)
 
 
 class TestHealthPlugin(unittest.TestCase):
@@ -36,7 +49,7 @@ class TestHealthPlugin(unittest.TestCase):
         self.plugin.logger = MagicMock()
 
         # Mock Matrix client methods
-        self.plugin.send_matrix_message = AsyncMock()
+        self.plugin.send_matrix_message = AsyncMock(side_effect=_accepted_send)
         self.plugin.send_matrix_reaction = AsyncMock()
 
         # Create sample node data for testing
@@ -364,6 +377,28 @@ class TestHealthPlugin(unittest.TestCase):
             self.plugin.send_matrix_reaction.assert_called_once_with(
                 "!test:matrix.org", event.event_id, "❌"
             )
+
+        asyncio.run(run_test())
+
+    def test_handle_room_message_unaccepted_reply_is_consumed_without_success(self):
+        self.plugin.matches = MagicMock(return_value=True)
+        self.plugin.generate_response = MagicMock(return_value="Nodes: 1")
+        room = MagicMock()
+        room.room_id = "!test:matrix.org"
+        event = MagicMock()
+
+        async def run_test() -> None:
+            for response in (
+                None,
+                RoomSendError(message="denied", status_code="M_FORBIDDEN"),
+                _send_response(room.room_id, status=503),
+                _send_response("!other:matrix.org", status=200),
+            ):
+                self.plugin.send_matrix_message = AsyncMock(return_value=response)
+                self.plugin.send_matrix_reaction = AsyncMock()
+                result = await self.plugin.handle_room_message(room, event, "full")
+                self.assertTrue(result)
+                self.plugin.send_matrix_reaction.assert_not_called()
 
         asyncio.run(run_test())
 
